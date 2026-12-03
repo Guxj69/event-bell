@@ -183,7 +183,7 @@
     <div class="panel">
       <div class="hd"><b id="formTitle">挂一盏新铃</b></div>
       <div class="bd">
-        <div class="fld">
+        <div class="fld" id="wrapName">
           <label>① 哪个程序</label>
           <input type="text" id="fName" list="procList" placeholder="OpenMausBot.exe">
           <datalist id="procList"></datalist>
@@ -200,10 +200,22 @@
           <select id="fType">
             <option value="process-start">它启动的时候</option>
             <option value="process-stop">它退出的时候</option>
+            <option value="file-appear">某个文件夹里出现新文件时</option>
           </select>
         </div>
 
-        <div class="fld">
+        <div class="fld" id="wrapFile" style="display:none">
+          <label>②b 盯哪个文件夹</label>
+          <input type="text" id="fDir" placeholder="E:\event-bell\inbox">
+          <div class="hint">目录里一出现新文件就响。<b>这道门不吃 WMI 订阅额度</b>（用的是系统目录通知），
+            想开多少道都行 —— 这才是"多开几道门"的正路。</div>
+          <button type="button" class="mini" id="pickDir" style="margin-top:7px">浏览文件夹…</button>
+          <label style="margin-top:12px">②c 只认这些文件（可选）</label>
+          <input type="text" id="fFilter" placeholder="*.json">
+          <div class="hint">不填就是任何新文件都响。多个用竖线：<code>*.csv|*.xlsx</code></div>
+        </div>
+
+        <div class="fld" id="wrapCmdline2">
           <label>③ 只要命令行含这个词才算（可选）</label>
           <input type="text" id="fCmd" placeholder="freellmapi">
           <div class="hint">同一个 exe 有好多份时必须填。比如 <code>node.exe</code> 同时跑着 Magpie、FreeLLMAPI、几个 bili，不填就会全都误触发。</div>
@@ -222,10 +234,24 @@
           <label>④ 然后做什么</label>
           <select id="fAct">
             <option value="launch">启动另一个程序（把两个程序绑一起）</option>
+            <option value="run-tool">执行一个工具（AI 提申请，我代办）</option>
             <option value="poke-guard">叫醒守护，让它立刻巡检一遍</option>
             <option value="run">起一条命令（高级）</option>
+            <option value="reply">只回一张回执</option>
             <option value="log">只在日志里记一笔</option>
           </select>
+        </div>
+
+        <div class="fld" id="wrapTool" style="display:none">
+          <label>用哪个工具</label>
+          <select id="fTool">
+            <option value="">按申请单决定（一扇总门分派多种工具）</option>
+          </select>
+          <div class="hint">名单来自 <code>tools.json</code> —— <b>只有人能加，AI 加不进去</b>。
+            申请单里报一个没登记的名字，只会被拒并在日志里留一条审计。</div>
+          <div class="hint">申请单长这样，丢进被盯的文件夹就行：<br>
+            <code>{"tool":"hash","file":"D:\\某个文件.bin"}</code><br>
+            办完的回执在 <code>outbox\同名.result.json</code>，AI 读它拿结果。</div>
         </div>
 
         <div class="fld" id="wrapLaunch" style="display:none">
@@ -304,6 +330,7 @@
 const $ = id => document.getElementById(id);
 let RULES = [];          // 当前规则（原始形状，直接回存）
 let EDITING = null;      // 正在编辑的 id
+let HERE = "";           // 监听程序所在目录（{here} 用它替换，卡片才显示真实路径）
 
 function toast(msg, kind){
   const t = $("toast");
@@ -329,6 +356,10 @@ async function api(path, body){
 async function refreshHealth(){
   try{
     const d = await api("/health");
+    if(d.here && d.here !== HERE){
+      HERE = d.here;
+      if(RULES.length) loadRules();     // 让 {here} 显示成真实路径
+    }
     $("dot").className = "dot " + (d.mode === "wmi" ? "on" : d.mode === "poll" ? "poll" : "off");
     $("modeTx").innerHTML = d.mode === "wmi"
       ? "事件模式 <b>WMI</b>（零轮询）"
@@ -370,11 +401,14 @@ async function loadRules(){
   box.innerHTML = RULES.map(r => {
     const w = r.when || {}, acts = r.then || [];
     const isStop = w.type === "process-stop";
+    const isFile = w.type === "file-appear";
     const actTx = acts.map(a =>
       a.type === "poke-guard" ? "叫醒守护"
       : a.type === "launch" ? "启动 <code>" + esc(a.exe || "") + "</code>"
       + (a.args ? "　参数 " + esc(Array.isArray(a.args) ? a.args.join(" ") : a.args) : "")
       : a.type === "run" ? "起命令 <code>" + esc(oneLine(a.cmd)) + "</code>"
+      : a.type === "run-tool" ? "执行工具 <code>" + esc(a.tool || "按申请单") + "</code>"
+      : a.type === "reply" ? "回执「" + esc(a.text || "") + "」"
       : "记日志「" + esc(a.text || "") + "」"
     ).join("、");
     return `<div class="rule">
@@ -385,12 +419,15 @@ async function loadRules(){
       </div>
       <div class="top">
         <span class="nm">${esc(r.id)}</span>
-        <span class="tag ${isStop?'stop':''}">${isStop?'退出时':'启动时'}</span>
+        <span class="tag ${isStop?'stop':''}">${isFile?'文件门':(isStop?'退出时':'启动时')}</span>
       </div>
       <div class="flow">
-        <code>${esc(w.name || "")}</code>
-        ${w.cmdlineHas ? " 且命令行含 <code>" + esc(w.cmdlineHas) + "</code>" : ""}
-        ${isStop ? " 一退出 → " : " 一启动 → "}${actTx}
+        ${isFile
+          ? '<code>' + esc((w.dir || "").replace("{here}", HERE)) + '</code> 里出现 <code>' + esc(w.filter || "*") + '</code> → '
+          : '<code>' + esc(w.name || "") + '</code>'
+            + (w.cmdlineHas ? " 且命令行含 <code>" + esc(w.cmdlineHas) + "</code>" : "")
+            + (isStop ? " 一退出 → " : " 一启动 → ")}
+        ${actTx}
       </div>
       ${w.fireOnStart ? '<div class="why">监听起来时若已在跑，会补响一次</div>' : ""}
       ${r.why ? '<div class="why">' + esc(r.why) + '</div>' : ""}
@@ -410,13 +447,40 @@ function syncAct(){
   const v = $("fAct").value;
   $("wrapLaunch").style.display = v === "launch" ? "" : "none";
   $("wrapCmd").style.display = v === "run" ? "" : "none";
-  $("wrapText").style.display = v === "log" ? "" : "none";
+  $("wrapText").style.display = (v === "log" || v === "reply") ? "" : "none";
+  $("wrapTool").style.display = v === "run-tool" ? "" : "none";
 }
 function syncType(){
-  $("wrapSweep").style.display = $("fType").value === "process-start" ? "" : "none";
+  const t = $("fType").value;
+  const isFile = t === "file-appear";
+  $("wrapSweep").style.display = t === "process-start" ? "" : "none";
+  $("wrapFile").style.display = isFile ? "" : "none";
+  /* 文件门不看进程：把 ① 和 ③ 收起来，免得让人以为非得填 */
+  $("wrapName").style.display = isFile ? "none" : "";
+  $("wrapCmdline2").style.display = isFile ? "none" : "";
+  /* 文件门默认就是"按申请单执行工具"，省一步操作。
+     但如果人家已经填了要启动的程序（launch + exe），就别抢他的选择。 */
+  if(isFile){
+    const act = $("fAct").value;
+    if((act === "poke-guard" || (act === "launch" && !$("fExe").value.trim()))){
+      $("fAct").value = "run-tool";
+    }
+  }
+  syncAct();
 }
 $("fAct").onchange = syncAct;
 $("fType").onchange = syncType;
+
+/* 工具白名单（只读）：给 ④ 的下拉填选项 */
+async function loadTools(){
+  let d;
+  try{ d = await api("/api/tools"); }catch(e){ return; }
+  const sel = $("fTool");
+  sel.innerHTML = '<option value="">按申请单决定（一扇总门分派多种工具）</option>'
+    + (d.tools || []).map(t =>
+        `<option value="${esc(t.id)}">${esc(t.name)} — ${esc(t.exe)}</option>`).join("");
+}
+loadTools();
 
 /* 批处理不是进程：它跑起来叫 cmd.exe。填了壳但没填「命令行含」= 每个黑窗口都响。 */
 const SHELLS = ["cmd.exe","conhost.exe","powershell.exe","pwsh.exe","wscript.exe","cscript.exe"];
@@ -440,10 +504,12 @@ function openPicker(mode, cb){
   PICK.mode = mode; PICK.cb = cb; PICK.sel = null; PICK.fs = false;
   $("pickTitle").textContent = mode === "watch"
     ? "选要盯的程序（它一跑，就做事）"
+    : mode === "dir" ? "选一个文件夹（这个文件夹里出现新文件就响）"
     : "选要启动的程序（它会被拉起来）";
   $("pickQ").value = ""; $("pickSel").textContent = "";
   $("pickFs").style.display = "none"; $("pickList").style.display = "";
   $("pickMask").classList.add("on");
+  if(mode === "dir"){ $("pickList").style.display = "none"; loadFs(""); return; }
   loadApps("");
   setTimeout(() => $("pickQ").focus(), 30);
 }
@@ -497,23 +563,42 @@ async function loadFs(p){
     `<div class="it" data-i="${i}"><span class="n">${x.kind === "dir" ? "📁 " : ""}${esc(x.name)}</span>
        <span class="p" title="${esc(x.path)}">${x.kind === "dir" ? "" : esc(x.path)}</span></div>`).join("");
   const items = [...document.querySelectorAll("#fsList .it")];
+  const dirMode = PICK.mode === "dir";
   items.forEach(el => {
     el.onclick = () => {
       const x = d.items[+el.dataset.i];
-      if(x.kind === "dir"){ loadFs(x.path); return; }         // 文件夹：进去
-      PICK.sel = x;                                            // 程序：选中
+      if(x.kind === "dir"){
+        if(dirMode){                       // 选目录：点一下就是"要这个"
+          PICK.sel = x;
+          items.forEach(y => y.classList.remove("sel"));
+          el.classList.add("sel");
+          $("pickSel").textContent = x.path;
+          return;
+        }
+        loadFs(x.path); return;            // 选程序：进目录继续找
+      }
+      if(dirMode) return;                  // 目录模式不理文件
+      PICK.sel = x;                        // 程序：选中
       items.forEach(y => y.classList.remove("sel"));
       el.classList.add("sel");
       $("pickSel").textContent = x.path;
     };
     el.ondblclick = () => {
       const x = d.items[+el.dataset.i];
-      if(x.kind === "dir") loadFs(x.path); else pickOk();
+      if(x.kind === "dir") loadFs(x.path); else if(!dirMode) pickOk();
     };
   });
 }
 
 function pickOk(){
+  if(PICK.mode === "dir"){
+    /* 目录模式：点了某个文件夹就用它；没点就用现在打开的这个（省一次点击） */
+    const p = (PICK.sel && PICK.sel.path) || $("fsPath").textContent;
+    if(!p || p === "这台电脑"){ toast("先进到一个文件夹，或点选一个文件夹", "err"); return; }
+    PICK.cb({path: p});
+    closePicker();
+    return;
+  }
   if(!PICK.sel){ toast(PICK.fs ? "先在盘里点一个程序" : "先点一个程序", "err"); return; }
   PICK.cb(PICK.sel);
   closePicker();
@@ -544,6 +629,7 @@ $("pickA").onclick = () => openPicker("watch", a => {
   syncShellWarn();
 });
 $("pickB").onclick = () => openPicker("launch", a => { $("fExe").value = a.path; });
+$("pickDir").onclick = () => openPicker("dir", x => { $("fDir").value = x.path; });
 
 function resetForm(){
   EDITING = null;
@@ -552,6 +638,7 @@ function resetForm(){
   $("fCmd").value = ""; $("fAct").value = "launch";
   $("fCmdline").value = ""; $("fText").value = "";
   $("fExe").value = ""; $("fArgs").value = "";
+  $("fDir").value = ""; $("fFilter").value = ""; $("fTool").value = "";
   $("fDeb").value = 30; $("fSweep").checked = false; $("fWhy").value = "";
   $("saveBtn").textContent = "挂上去";
   $("cancelBtn").style.display = "none";
@@ -572,6 +659,9 @@ function editRule(id){
   $("fExe").value = a.exe || "";
   $("fArgs").value = Array.isArray(a.args) ? a.args.join(" ") : (a.args || "");
   $("fText").value = a.text || "";
+  $("fDir").value = w.dir || "";
+  $("fFilter").value = w.filter || "";
+  $("fTool").value = a.tool || "";
   $("fDeb").value = r.debounceSec || 30;
   $("fSweep").checked = !!w.fireOnStart;
   $("fWhy").value = r.why || "";
@@ -583,14 +673,26 @@ function editRule(id){
 $("cancelBtn").onclick = resetForm;
 
 $("saveBtn").onclick = async () => {
-  const name = $("fName").value.trim();
-  if(!name){ toast("先填程序名", "err"); return; }
-  const c = $("fCmd").value.trim();
-  if(SHELLS.indexOf(name.toLowerCase().split("|")[0]) >= 0 && !c &&
-     !confirm("cmd.exe 没填「命令行含」，每开一个黑窗口都会响一次。\n仍要这样挂吗？")) return;
-  const when = {type: $("fType").value, name: name};
-  if(c) when.cmdlineHas = c;
-  if($("fType").value === "process-start" && $("fSweep").checked) when.fireOnStart = true;
+  const typ = $("fType").value;
+  const isFile = typ === "file-appear";
+  let when, name = "";
+  if(isFile){
+    const dir = $("fDir").value.trim().replace(/^"|"$/g, "");
+    if(!dir){ toast("先填要盯的文件夹", "err"); return; }
+    when = {type: "file-appear", dir: dir};
+    const ft = $("fFilter").value.trim();
+    if(ft) when.filter = ft;
+    name = dir.split(/[\\/]/).filter(Boolean).pop() || "door";
+  }else{
+    name = $("fName").value.trim();
+    if(!name){ toast("先填程序名", "err"); return; }
+    const c = $("fCmd").value.trim();
+    if(SHELLS.indexOf(name.toLowerCase().split("|")[0]) >= 0 && !c &&
+       !confirm("cmd.exe 没填「命令行含」，每开一个黑窗口都会响一次。\n仍要这样挂吗？")) return;
+    when = {type: typ, name: name};
+    if(c) when.cmdlineHas = c;
+    if(typ === "process-start" && $("fSweep").checked) when.fireOnStart = true;
+  }
 
   const kind = $("fAct").value;
   const act = {type: kind};
@@ -606,7 +708,13 @@ $("saveBtn").onclick = async () => {
     if(!line){ toast("填一下要跑的命令", "err"); return; }
     act.cmd = line;
   }
+  if(kind === "run-tool"){
+    const t = $("fTool").value.trim();
+    if(t) act.tool = t;
+    /* 不选工具也合法：由申请单里的 tool 决定。工具最终仍要过 tools.json 白名单 */
+  }
   if(kind === "log") act.text = $("fText").value.trim() || "（空）";
+  if(kind === "reply") act.text = $("fText").value.trim() || "收到";
   if(kind === "poke-guard") act.who = EDITING || autoId(name, when.type);
 
   const rule = {
@@ -632,9 +740,12 @@ $("saveBtn").onclick = async () => {
 };
 
 function autoId(name, type){
+  const tail = type === "process-stop" ? "-stopped"
+             : type === "file-appear" ? "-files"
+             : "-started";
   const base = name.split("|")[0].replace(/\.exe$/i, "")
     .replace(/[^A-Za-z0-9\u4e00-\u9fa5]+/g, "-").toLowerCase()
-    + (type === "process-stop" ? "-stopped" : "-started");
+    + tail;
   let id = base, n = 2;
   while(RULES.some(r => r.id === id && r.id !== EDITING)) id = base + "-" + (n++);
   return id;

@@ -2,14 +2,27 @@
   "_说明": [
     "事件触发器规则表（由 evt_watch.py 执行）。一句话：某个程序一启动/一退出，就去做约定的事。",
     "「就象在门上挂了一个铃，门一开，铃就响。」轮询是隔一会儿去推一下门，这个是门一动就响。",
-    "下面这条是示例，可以改也可以删。最简单的改法：跑 python evt_watch.py --open，在网页上点。",
-    "when.type：process-start（启动）/ process-stop（退出）",
-    "when.name：exe 名，不区分大小写；多个用 | 分隔，如 \"node.exe|python.exe\"",
+    "下面两条是示例，可以改也可以删。最简单的改法：跑 python evt_watch.py --open，在网页上点。",
+    "",
+    "两类门：",
+    "  进程门  when.type = process-start / process-stop —— 某程序启动/退出。走 WMI，一份订阅可盯约 400 个程序名。",
+    "  文件门  when.type = file-appear —— 某目录里出现新文件。走系统目录通知，**不吃 WMI 订阅额度**，想开多少道都行。",
+    "",
+    "when.name：exe 名，不区分大小写；多个用 | 分隔，如 \"node.exe|python.exe\"（进程门用）",
+    "when.dir：要盯的目录（文件门用）",
+    "when.filter：只认哪些文件名，如 *.json 或 *.csv（文件门用，默认 *）",
     "when.cmdlineHas：可选。命令行里必须含这个子串才算 —— node.exe 这类多实例进程必须写，否则会误触发",
     "when.fireOnStart：可选。监听起来时若目标已在跑，补触发一次（抓'开机那一次'靠它）",
-    "then.type：run（起一条命令）/ poke-guard（叫醒本机守护立刻巡检）/ log（只记一行）",
+    "",
+    "then.type 六种：",
+    "  launch     启动另一个程序（只给 exe 路径，不用写命令行）",
+    "  run        起一条完整命令（高级用法）",
+    "  run-tool   按 tools.json 白名单执行一个工具（AI 提申请，本程序代办）",
+    "  reply      只写一张回执（确认收到）",
+    "  poke-guard 叫醒本机守护立刻巡检",
+    "  log        只记一行",
     "then.cmd 里 {pyw} 换成 pythonw 全路径、{here} 换成脚本目录",
-    "debounceSec：同一条规则多少秒内不重复触发，默认 30",
+    "debounceSec：同一条规则多少秒内不重复触发，默认 30（文件门按「规则+文件名」各算各的）",
     "pollSec：顶层可选项。只在 WMI 抢不到、降级成轮询时才用到，默认 5 秒（1~600）",
     "改完这个文件：python evt_watch.py --open 在界面上改（自动生效），或 curl 127.0.0.1:47323/reload"
   ],
@@ -26,6 +39,19 @@
       ],
       "debounceSec": 30,
       "why": "示例：记事本一启动就在日志里记一笔。确认能跑通之后可以删掉它"
+    },
+    {
+      "id": "ai-request",
+      "when": {
+        "type": "file-appear",
+        "dir": "{here}\\inbox",
+        "filter": "*.json"
+      },
+      "then": [
+        { "type": "run-tool" }
+      ],
+      "debounceSec": 3,
+      "why": "第二类示例：AI 碰不到真正的执行权限，就往 inbox 丢一张申请单；门一开，本程序按 tools.json 替它办，回执写进 outbox。工具从申请单的 tool 字段取，未登记的一律拒绝并记审计"
     }
   ]
 }

@@ -9,6 +9,10 @@ __pycache__/
 # 规则表的临时写入文件
 events.json.tmp
 
+# 信箱里的运行时文件（README 保留）
+inbox/*.json
+outbox/*.json
+
 # 编辑器
 .vscode/
 .idea/

@@ -2,14 +2,23 @@
 
 > 象在门上挂了一个铃——门一开，铃就响。
 >
-> 某个程序一启动 / 一退出，就去做约定的事。不用轮询，不用开机自启，不改别人的程序。
+> 某个程序一启动 / 一退出 / 某个文件夹里出现新文件，就去做约定的事。不用轮询，不用开机自启，不改别人的程序。
 
-一个 Windows 上的小工具（Python，单文件，无外部服务）：**监听进程的诞生与消亡，按你写的规则触发动作**。
+一个 Windows 上的小工具（Python，单文件，无外部服务）：**监听进程的诞生与消亡、以及文件夹里新落下的文件，按你写的规则触发动作**。
 
 ```
 你写一条规则：  OpenMausBot.exe 一启动  →  跑这条命令
 它就真的在 0.8 秒内去做，之后一直安静地挂着，CPU ≈ 0
 ```
+
+**门有两种，想开多少道开多少道：**
+
+| 门 | 盯什么 | 花不花 WMI 额度 |
+|---|---|---|
+| **进程门** `process-start` / `process-stop` | 某个 exe 启动 / 退出 | 一份订阅能盯约 **400 个程序名**，两类事件共 **2 份订阅** |
+| **文件门** `file-appear` | 某个文件夹里出现新文件（可只认 `*.json`） | **不花**。走系统目录通知，一个目录一个句柄 |
+
+这就是"多开几道门"的正路：**文件门随便开，进程门靠名单**。
 
 **最短的用法，就是把两个程序绑在一起**——它本质上是"程序 A 一跑，程序 B 也跟着跑"：
 
@@ -124,15 +133,33 @@ python evt_watch.py --list
 --bind EXE            程序名（多个用 | 分隔）
   --stop-event        改成"退出时"而不是"启动时"
   --cmdline SUB       命令行必须含这个子串才算（多实例进程必填）
-  --act TYPE          poke-guard（默认）/ launch / run / log
+  --act TYPE          poke-guard / launch / run / run-tool / reply / log
   --exe PATH          --act launch 时要启动的程序（完整路径）
   --args "…"          --act launch 时的启动参数（可选）
   --cmd CMD           --act run 时要跑的命令
-  --text TXT          --act log 时日志里写什么
+  --tool ID           --act run-tool 时要执行的工具（tools.json 里登记的 id）
+  --text TXT          --act log / reply 时写什么
   --debounce SEC      多少秒内不重复，默认 30
   --no-sweep          监听起来时若已在跑，不补触发
   --why NOTE          备注
   --id ID             指定规则 id（不填自动生成）
+```
+
+`--bind-file` 开一道文件门（盯目录，不吃 WMI 额度）：
+
+```
+--bind-file DIR       要盯的文件夹（不存在会自动建）
+  --filter GLOB       只认这些文件名，如 *.json 或 *.csv|*.xlsx（默认 *）
+  --act TYPE          同上；文件门默认 run-tool
+  --debounce SEC      多少秒内不重复，默认 3（按「规则+文件名」各算各的）
+```
+
+```bash
+# 开一道门：inbox 里出现 .json，就按申请单执行工具
+python evt_watch.py --bind-file .\inbox --filter *.json --act run-tool
+
+# 开一道门：watch 目录里出现 .csv，就用记事本打开
+python evt_watch.py --bind-file E:\watch --filter *.csv --act launch --exe C:\Windows\notepad.exe
 ```
 
 "两个程序绑一起"最常用的写法：
@@ -153,6 +180,7 @@ GET  /              可视化界面
 GET  /health        报活（mode / 规则数 / 最近触发 / 运行时长）
 GET  /api/rules     整张规则表（原始 JSON）
 GET  /api/procs     正在跑的进程名（去重）
+GET  /api/tools     工具白名单（tools.json，只读），给"用哪个工具"下拉用
 GET  /api/apps?q=   可启动的程序清单（名字 + 完整路径），给"选程序"用
 GET  /api/fs?p=     列某个目录（只读），给"浏览磁盘"用
 POST /api/save      整表保存 {"rules":[...]} → 写盘并立刻生效
@@ -202,20 +230,90 @@ curl -s -X POST 127.0.0.1:47323/api/save \
 
 | 字段 | 意思 | 注意 |
 |---|---|---|
-| `when.type` | `process-start` / `process-stop` | 启动 / 退出 |
-| `when.name` | exe 名，不分大小写 | **多个用 `\|` 分隔**：`"node.exe\|python.exe"` |
+| `when.type` | `process-start` / `process-stop` / `file-appear` | 启动 / 退出 / 文件夹里出现新文件 |
+| `when.name` | exe 名，不分大小写（进程门用） | **多个用 `\|` 分隔**：`"node.exe\|python.exe"` |
+| `when.dir` | 要盯的文件夹（文件门用） | 可用 `{here}` 占位符 |
+| `when.filter` | 只认哪些文件名（文件门用） | `*.json`；多个用 `\|`：`"*.csv\|*.xlsx"`；默认 `*` |
 | `when.cmdlineHas` | 命令行必须含这个子串 | **多实例进程必填**。`node.exe` 往往有好几份（网关、代理、各种服务），只看名字会全都误触发 |
 | `when.fireOnStart` | 监听起来时若目标已在跑，补触发一次 | 监听通常比目标晚起几秒，不勾就抓不到"开机那一次" |
-| `then[].type` | `run` / `poke-guard` / `log` | 命令 / 叫醒本机守护 / 只记一行 |
+| `then[].type` | `launch` / `run` / `run-tool` / `reply` / `poke-guard` / `log` | 见下表 |
 | `then[].cmd` | 命令数组 | 支持 `{pyw}`、`{here}` 占位符 |
-| `debounceSec` | 同一条规则多少秒内不重复 | 默认 30，防止一次操作触发一串 |
+| `debounceSec` | 同一条规则多少秒内不重复 | 默认 30；文件门按「规则+文件名」各算各的 |
 
-### 三种动作
+### 六种动作
 
-- **`log`**：只往 `logs/events.log` 写一行。最安全，用来先确认"规则真的被触发了"。
-- **`run`**：起一条命令（脱离父进程，不会因为监听退出而被带走）。
+- **`launch`**：启动一个程序。只给 exe 路径（`+ 可选 args`），工作目录自动取 exe 所在目录。
+- **`run`**：起一条完整命令（脱离父进程，不会因为监听退出而被带走）。高级用法。
+- **`run-tool`**：按 `tools.json` 白名单执行一个工具。`tool` 可以不写 —— 那就由申请单里的 `tool` 字段决定（**一扇总门分派多种工具**）。
+- **`reply`**：只写一张回执（确认收到，不干活）。
 - **`poke-guard`**：打个 HTTP 请求叫醒另一个本机程序（默认端口 `47322`）。
   这是给"已经有一个常驻巡检进程"的场景准备的。**没装那个守护也没关系**——它只会在日志里写"没回应"，不会报错。
+- **`log`**：只往 `logs/events.log` 写一行。最安全，用来先确认"规则真的被触发了"。
+
+---
+
+## 第二类：让 AI "开个门"，你替它动手
+
+有些事 AI 自己办不到 —— 它没有权限、没有界面、或者那个程序只能在桌面点。
+但**它能写文件**。所以给它一扇"只能写信、不能动手"的门：
+
+```
+AI 把申请单丢进 inbox        ← 门（AI 碰得到）
+        ↓
+本程序查 tools.json 白名单   ← 铃（AI 碰不到它的执行身份）
+        ↓
+办完把回执写进 outbox        ← AI 读回执拿结果
+```
+
+申请单就一行 JSON，丢进被盯的文件夹就行：
+
+```json
+{"tool": "hash", "file": "D:\\某个文件.bin"}
+```
+
+回执自动落在 `outbox\同名.result.json`：
+
+```json
+{"ok": true, "tool": "hash", "code": 0,
+ "out": "SHA1 的 ... 哈希:\r\n7e607092...\r\nCertUtil: -hashfile 命令成功完成。"}
+```
+
+### 三步配起来
+
+**1) 登记工具**（`tools.json` —— 只有人能改，AI 改不进去）
+
+```json
+{"tools": [
+  {"id": "hash",
+   "exe": "C:\\Windows\\System32\\certutil.exe",
+   "args": ["-hashfile"],
+   "acceptsFile": true,
+   "timeoutSec": 60}
+]}
+```
+
+**2) 开一道文件门**（界面里 ② 选"某个文件夹里出现新文件时"，或一行命令）
+
+```bash
+python evt_watch.py --bind-file .\inbox --filter *.json --act run-tool
+```
+
+**3) 让 AI 写申请单**。它只需要文件读写权限。
+
+### 三条红线（这份设计不能松）
+
+| 红线 | 为什么 |
+|---|---|
+| **AI 只能说"用哪个工具、处理哪个文件"** | 说"执行什么命令"就等于把整台机器交出去。参数写死在 `tools.json` 里 |
+| **没登记的一律拒绝，拒绝也记日志** | 拒绝是审计，不是报错。日志里能看到"某个 AI 试图调 format-disk，被拒" |
+| **列表传参，不经 shell；路径再查一次** | 纵深防御：将来谁把代码改成 `shell=True`，也不至于被拼进命令 |
+
+需要不同用法？**登记多个 id，每个 id 一套固定参数**。不要给 AI 一个"万能参数"。
+
+### 它不适合什么
+
+- 需要 UAC 提权的程序：本程序以普通用户身份跑，起不了。真要办，给它建一个"以最高权限运行"的计划任务，再把 `schtasks /run /tn 名字` 登记成一个工具 —— **这一步必须人工做一次**，AI 不能自己加。
+- 长时间跑的服务：这是"办一件事、拿回执"，不是进程管理器。要常驻的交给启动器（`services.json`）。
 
 ---
 
@@ -341,11 +439,15 @@ Get-CimInstance -Namespace root -ClassName __ArbitratorConfiguration
 evt_watch.py        主程序（单文件，标准库 + pywin32/psutil）
 evt_ui.html         可视化界面（单文件，无依赖）
 events.json         规则表（改它 / 或者用界面改）
+tools.json          工具白名单（"AI 开个门，你替它办"的那份名单）
+inbox/              AI 往这儿丢申请单（.json）
+outbox/             回执落在这儿（同名 .result.json）
 requirements.txt
 logs/events.log     运行日志（自动创建，已 gitignore）
 ```
 
-状态文件（心跳 / 停止标志）默认放在脚本目录；如果 `~/.openmausbot` 存在则放那里（历史兼容）。可用 `EVT_STATE_DIR`、`EVT_LOG`、`OMB_EVENTS`、`OMB_EVT_API` 覆盖。
+状态文件（心跳 / 停止标志）默认放在脚本目录；如果 `~/.openmausbot` 存在则放那里（历史兼容）。
+可用 `EVT_STATE_DIR`、`EVT_LOG`、`OMB_EVENTS`、`OMB_TOOLS`、`OMB_INBOX`、`OMB_OUTBOX`、`OMB_EVT_API` 覆盖。
 
 ## License
 

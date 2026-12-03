@@ -46,9 +46,11 @@ HTTP（只听 127.0.0.1）：
     GET  /reload        重读磁盘上的规则表
 """
 import argparse
+import fnmatch
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -66,12 +68,17 @@ _STATE_DIR = (os.environ.get("EVT_STATE_DIR")
                   if os.path.isdir(os.path.expanduser("~/.openmausbot")) else KIT))
 OMB = _STATE_DIR
 EVT = os.environ.get("OMB_EVENTS") or os.path.join(KIT, "events.json")
+TOOLS = os.environ.get("OMB_TOOLS") or os.path.join(KIT, "tools.json")
+# 第二类（AI 无权限时替它动手）的"信箱"：AI 往 INBOX 里丢一张申请单 = 开门，
+# 触发器查白名单后执行，再把回执写进 OUTBOX。AI 全程只需要文件读写权限。
+INBOX = os.environ.get("OMB_INBOX") or os.path.join(KIT, "inbox")
+OUTBOX = os.environ.get("OMB_OUTBOX") or os.path.join(KIT, "outbox")
 LOG = os.environ.get("EVT_LOG") or os.path.join(KIT, "logs", "events.log")
 HB = os.path.join(_STATE_DIR, ".evt-watch.heartbeat")
 STOP = os.path.join(_STATE_DIR, ".evt-watch.stop")
 STATE = os.path.join(_STATE_DIR, ".evt-watch.state.json")
 UI = os.path.join(KIT, "evt_ui.html")         # 可视化界面（单文件，无外网依赖）
-MUTEX = "Local\\OMB-Evt-Watch"
+MUTEX = os.environ.get("EVT_MUTEX") or "Local\\OMB-Evt-Watch"
 API_PORT = int(os.environ.get("OMB_EVT_API") or 47323)
 GUARD_PORT = int(os.environ.get("OMB_GUARD_API") or 47322)
 WMI_TIMEOUT_MS = 60000          # 等事件的最长时间；到点没事件就继续等（说明一切正常）
@@ -129,8 +136,19 @@ def load_rules():
         w = r.get("when") or {}
         typ = str(w.get("type") or "").strip()
         name = str(w.get("name") or "").strip()
-        if typ not in ("process-start", "process-stop") or not name:
-            log("第 %d 条规则缺 when.type / when.name，跳过" % (i + 1))
+        if typ in ("process-start", "process-stop"):
+            if not name:
+                log("第 %d 条规则缺 when.name（哪个程序），跳过" % (i + 1))
+                continue
+            names = [x.strip().lower() for x in name.split("|") if x.strip()]
+        elif typ == "file-appear":
+            # 文件门不看进程名，看目录。dir 缺失就是坏规则。
+            if not str(w.get("dir") or "").strip():
+                log("第 %d 条文件门缺 when.dir（要盯哪个目录），跳过" % (i + 1))
+                continue
+            names = []
+        else:
+            log("第 %d 条 when.type 不认识（%s），跳过" % (i + 1, typ or "空"))
             continue
         acts = r.get("then") or []
         if not isinstance(acts, list) or not acts:
@@ -139,7 +157,8 @@ def load_rules():
         out.append({
             "id": str(r.get("id") or ("rule-%d" % (i + 1))),
             "type": typ,
-            "names": [x.strip().lower() for x in name.split("|") if x.strip()],
+            "when": w,
+            "names": names,
             "cmdlineHas": (str(w.get("cmdlineHas") or "").strip().lower() or None),
             "then": acts,
             "debounce": float(r.get("debounceSec") or 30),
@@ -167,6 +186,167 @@ def poke_guard(who="evt"):
         return True
     except OSError:
         return False
+
+
+# ------------------------------------------- 工具白名单（替 AI 动手的第二类"铃"）
+# 老板的比喻：「把另一个 AI 无法接触的铃挂在门上，AI 把门开，铃就跟着响。」
+#   门 = AI 碰得到的东西（往 inbox 丢一张申请单）
+#   铃 = 本程序（AI 碰不到它的执行权限）
+# 所以在设计上必须满足三条：
+#   1. AI 只能说"用哪个工具、处理哪个文件"，绝不能说"执行什么命令"（工具在 tools.json 里登记）。
+#   2. 未登记的一律拒绝，拒绝也记日志（这是审计，不是报错）。
+#   3. 走列表传参（不带 shell），路径再做一次纵深检查。
+def load_tools():
+    try:
+        with open(TOOLS, encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return []
+    except Exception:
+        log("工具白名单读不了：%s" % traceback.format_exc(limit=1).replace("\n", " "))
+        return []
+    ts = d.get("tools") if isinstance(d, dict) else d
+    out = []
+    for t in (ts or []):
+        if isinstance(t, dict) and str(t.get("id") or "").strip() and str(t.get("exe") or "").strip():
+            out.append(t)
+    return out
+
+
+def find_tool(tid):
+    for t in load_tools():
+        if str(t.get("id")) == str(tid):
+            return t
+    return None
+
+
+_BAD_PATH_CHARS = set("&|<>^%\"'`\n\r\t")
+
+
+def _safe_file_arg(p):
+    """校验申请单里的文件：必须是已存在的绝对路径普通文件。
+
+    本来就用列表起进程（没有 shell 参与），这里再挡一次是纵深防御 ——
+    将来谁把代码改成 shell=True，也不至于被拼进命令。
+    """
+    s = str(p or "").strip().strip('"')
+    if not s:
+        return None, "没给文件"
+    if any(c in _BAD_PATH_CHARS for c in s):
+        return None, "路径里含可疑字符"
+    if not os.path.isabs(s):
+        return None, "要给绝对路径"
+    if not os.path.isfile(s):
+        return None, "文件不存在"
+    return os.path.normpath(s), None
+
+
+def _write_receipt(name, payload):
+    """把回执写进 outbox。AI 读它就知道"办成了没、输出是什么"。"""
+    if not name:
+        return
+    try:
+        os.makedirs(OUTBOX, exist_ok=True)
+        base = str(name)
+        if base.lower().endswith(".json"):
+            base = base[:-5]
+        dst = os.path.join(OUTBOX, base + ".result.json")
+        tmp = dst + ".tmp"
+        payload = dict(payload, at=time.strftime("%Y-%m-%d %H:%M:%S"))
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, dst)
+    except Exception:
+        log("写回执失败：%s" % traceback.format_exc(limit=1).replace("\n", " "))
+
+
+def _dec(b):
+    """把子进程输出解成字符串。Windows 上的老程序（certutil 之类）多半吐 GBK，
+    直接按 utf-8 解会变乱码 —— 回执是给 AI 读的，乱码等于没写。"""
+    if not b:
+        return ""
+    for enc in ("utf-8", "gbk"):
+        try:
+            return b.decode(enc)
+        except Exception:
+            continue
+    return b.decode("utf-8", "replace")
+
+
+def run_tool(rule_id, tool_id, ev):
+    """按白名单执行一个工具。ev 里有 file 就当成"要处理的文件"，有 name 就写回执。"""
+    ev = ev or {}
+    name = ev.get("name") or ""
+    tid = str(tool_id or "").strip()
+    t = find_tool(tid)
+    if not t:
+        log("[%s] 拒绝：工具 %r 没登记（AI 只能调已登记的）" % (rule_id, tid))
+        _write_receipt(name, {"ok": False, "tool": tid, "error": "工具未登记在 tools.json"})
+        return False
+    exe = str(t.get("exe") or "").replace("{here}", KIT).strip().strip('"')
+    exe = os.path.expandvars(exe)
+    if not os.path.isfile(exe):
+        log("[%s] 拒绝：工具 %s 的程序不存在：%s" % (rule_id, tid, exe))
+        _write_receipt(name, {"ok": False, "tool": tid, "error": "程序不存在：" + exe})
+        return False
+    argv = [exe] + [str(x).replace("{here}", KIT) for x in (t.get("args") or [])]
+    f = ev.get("file")
+    if f:
+        if not t.get("acceptsFile"):
+            log("[%s] 拒绝：工具 %s 不接受文件参数，但申请单里给了 file" % (rule_id, tid))
+            _write_receipt(name, {"ok": False, "tool": tid, "error": "该工具不接受文件参数"})
+            return False
+        p, why = _safe_file_arg(f)
+        if why:
+            log("[%s] 拒绝：文件不合法（%s）：%r" % (rule_id, why, f))
+            _write_receipt(name, {"ok": False, "tool": tid, "error": "文件不合法：" + why})
+            return False
+        argv.append(p)
+    try:
+        timeout = min(600, max(5, int(t.get("timeoutSec") or 120)))
+    except Exception:
+        timeout = 120
+    cwd = str(t.get("cwd") or "").replace("{here}", KIT) or (os.path.dirname(exe) or KIT)
+    log("[%s] 执行工具 %s：%s" % (rule_id, tid, " ".join(argv)))
+    try:
+        r = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=timeout)
+        out = _dec(r.stdout)[-4000:]
+        err = _dec(r.stderr)[-2000:]
+        ok = r.returncode == 0
+        log("[%s] 工具 %s %s（退出码 %s）"
+            % (rule_id, tid, "完成" if ok else "失败", r.returncode))
+        _write_receipt(name, {"ok": ok, "tool": tid, "code": r.returncode,
+                              "argv": argv, "out": out, "err": err})
+        return ok
+    except subprocess.TimeoutExpired:
+        log("[%s] 工具 %s 超时（%d 秒），已放弃" % (rule_id, tid, timeout))
+        _write_receipt(name, {"ok": False, "tool": tid, "error": "超时 %d 秒" % timeout})
+        return False
+    except Exception:
+        log("[%s] 工具 %s 起不来：%s"
+            % (rule_id, tid, traceback.format_exc(limit=1).replace("\n", " ")))
+        _write_receipt(name, {"ok": False, "tool": tid,
+                              "error": traceback.format_exc(limit=1).replace("\n", " ")})
+        return False
+
+
+def _read_request(path):
+    """读 AI 丢进来的申请单。给了内容就读 JSON，没给就当"文件名即工具名"。"""
+    d = {}
+    try:
+        if os.path.getsize(path) <= 65536:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                raw = f.read().strip()
+            if raw.startswith("{"):
+                d = json.loads(raw)
+    except Exception:
+        d = {}
+    if not isinstance(d, dict):
+        d = {}
+    return d
 
 
 def run_action(a, rule_id, ev):
@@ -220,6 +400,23 @@ def run_action(a, rule_id, ev):
             log("[%s] 已启动程序：%s" % (rule_id, " ".join(argv)))
         except Exception:
             log("[%s] 启动失败：%s" % (rule_id, traceback.format_exc(limit=1).replace("\n", " ")))
+    elif typ == "run-tool":
+        # 工具可能在跑几十秒，不能占着事件线程 —— 丢到子线程去，铃响完就继续听下一声。
+        # 工具从哪来：优先看申请单里的 tool 字段（一扇总门分派多种工具），
+        # 规则里写死的 tool 作兜底。两边都空就是坏规则。
+        tid = str((ev or {}).get("tool") or a.get("tool") or "").strip()
+        if not tid:
+            log("[%s] run-tool 既没写 tool 又没在申请单里给 tool，跳过" % rule_id)
+            return
+        threading.Thread(target=run_tool, args=(rule_id, tid, ev), daemon=True,
+                         name="tool-" + tid).start()
+    elif typ == "reply":
+        # 只回一句话（适合"门开了但不需要真干活"的场景，比如确认收到）
+        _write_receipt((ev or {}).get("name"), {
+            "ok": True,
+            "text": str(a.get("text") or "").replace("{file}", str((ev or {}).get("file") or "")),
+        })
+        log("[%s] 已回执" % rule_id)
     elif typ == "poke-guard":
         ok = poke_guard(str(a.get("who") or rule_id))
         log("[%s] 叫醒守护：%s" % (rule_id, "已收到" if ok else "没回应（守护没在跑）"))
@@ -247,21 +444,25 @@ def _matches(rule, name, cmdline):
 _LAST = {}          # rule_id -> 上次触发时间（去抖）
 
 
-def _fire(rule, name, pid, kind, force=False):
+def _fire(rule, name, pid, kind, force=False, ev=None, once_per=None):
     now = time.time()
+    # 去抖的键：进程事件按规则算（同名程序反复启停要压住）；
+    # 文件门按「规则+文件名」算 —— 一次丢 10 个文件进来，10 个都该响。
+    key = rule["id"] if once_per is None else rule["id"] + "\x00" + str(once_per)
     with _LOCK:
-        last = _LAST.get(rule["id"], 0.0)
+        last = _LAST.get(key, 0.0)
         if not force and now - last < rule["debounce"]:
             return
-        _LAST[rule["id"]] = now
-    log("[%s] 触发（%s）：%s PID=%s" % (rule["id"], kind, name, pid))
+        _LAST[key] = now
+    log("[%s] 触发（%s）：%s%s"
+        % (rule["id"], kind, name, (" PID=%s" % pid) if pid else ""))
     with _LOCK:
         _RECENT.append({"rule": rule["id"], "name": str(name), "pid": str(pid),
                         "at": time.strftime("%Y-%m-%d %H:%M:%S")})
         del _RECENT[:-20]
     for a in rule["then"]:
         try:
-            run_action(a, rule["id"], None)
+            run_action(a, rule["id"], ev)
         except Exception:
             log("[%s] 动作异常：%s" % (rule["id"], traceback.format_exc(limit=1).replace("\n", " ")))
     _beat()
@@ -416,6 +617,140 @@ def _poll_worker(gen):
         prev = cur
 
 
+# ------------------------------------------------------- 文件门（第三类门类，不占 WMI 额度）
+def _parse_dir_changes(buf, n):
+    """把 ReadDirectoryChangesW 返回的裸 buffer 拆成 [(动作, 文件名)]。
+
+    格式是 FILE_NOTIFY_INFORMATION 链：前 4 字节"下一条的偏移"，接着 4 字节动作，
+    接着 4 字节文件名长度（字节数），再接着 UTF-16LE 的文件名。
+    """
+    out = []
+    off = 0
+    while off + 12 <= n:
+        try:
+            nxt, act, fnlen = struct.unpack_from("III", buf, off)
+        except Exception:
+            break
+        if fnlen < 0 or off + 12 + fnlen > n:
+            break
+        out.append((act, bytes(buf[off + 12: off + 12 + fnlen]).decode("utf-16-le", "ignore")))
+        if not nxt:
+            break
+        off += nxt
+    return out
+
+
+def _wait_stable(path, sec):
+    """文件刚出现时往往还在写；等大小连续两次一样，才算写完。
+
+    不等这一步，读到的是半截 JSON —— 然后判成"没有 tool 字段"，白响一次。
+    """
+    end = time.time() + sec
+    last = -1
+    while time.time() < end:
+        try:
+            s = os.path.getsize(path)
+        except OSError:
+            return
+        if s == last:
+            return
+        last = s
+        time.sleep(0.15)
+
+
+def _file_worker(rule, gen):
+    """盯一个目录：有新文件落进来就触发。
+
+    为什么不用 WMI 的 CIM_DataFile 事件：那个要按路径/扩展名订阅，一多就吃额度，
+    而且对"写完立刻改名"的文件不灵。ReadDirectoryChangesW 是系统的目录通知，
+    **一个句柄一个目录，完全不吃 WMI 配额**，等待期间 CPU ≈ 0。
+    这正是"多开几道门"最省的路子：想开多少道文件门都行。
+    """
+    import pywintypes
+    import win32con
+    import win32event
+    import win32file
+
+    w = rule["when"]
+    dirpath = str(w.get("dir") or "").replace("{here}", KIT)
+    filt = str(w.get("filter") or "*")
+    if not dirpath or not os.path.isdir(dirpath):
+        log("[%s] 文件门：目录不存在，跳过：%r" % (rule["id"], dirpath))
+        return
+    flags = (win32con.FILE_NOTIFY_CHANGE_FILE_NAME
+             | win32con.FILE_NOTIFY_CHANGE_LAST_WRITE
+             | win32con.FILE_NOTIFY_CHANGE_SIZE)
+    handle = None
+    ov = None
+    buf = win32file.AllocateReadBuffer(64 * 1024)
+    while not os.path.exists(STOP) and _GEN["v"] == gen:
+        try:
+            if handle is None:
+                handle = win32file.CreateFile(
+                    dirpath, win32con.GENERIC_READ,
+                    win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE
+                    | win32con.FILE_SHARE_DELETE,
+                    None, win32con.OPEN_EXISTING,
+                    win32con.FILE_FLAG_BACKUP_SEMANTICS | win32con.FILE_FLAG_OVERLAPPED,
+                    None)
+            if ov is None:
+                # pywin32 的 OVERLAPPED() 不会自己带事件 —— 必须手动建一个，
+                # 否则 WaitForSingleObject 报"句柄无效"（踩过）。
+                ov = pywintypes.OVERLAPPED()
+                ov.hEvent = win32event.CreateEvent(None, 0, 0, None)
+            # 一次只发起一个读，等它回来再发起下一个。
+            # 不能在"超时"时重新发起 —— 上一次的 IO 还挂在系统里，重复发起会互相打架。
+            win32file.ReadDirectoryChangesW(handle, buf, True, flags, ov, None)
+            signalled = False
+            while True:
+                rc = win32event.WaitForSingleObject(ov.hEvent, 1000)
+                if _GEN["v"] != gen or os.path.exists(STOP):
+                    try:
+                        win32file.CancelIoEx(handle, ov)
+                    except Exception:
+                        pass
+                    break
+                if rc == win32event.WAIT_OBJECT_0:
+                    signalled = True
+                    break
+                if rc == win32event.WAIT_TIMEOUT:
+                    continue                  # 一秒没动静：回头看看要不要退，接着等
+                raise RuntimeError("等目录通知返回 %r" % (rc,))
+            if not signalled:
+                break
+            n = win32file.GetOverlappedResult(handle, ov, False)
+            win32event.ResetEvent(ov.hEvent)
+            for act, name in _parse_dir_changes(buf, n):
+                if not name or act not in (1, 3):      # 1=新增  3=改名进来
+                    continue
+                if not fnmatch.fnmatch(name.lower(), filt.lower()):
+                    continue
+                full = os.path.join(dirpath, name)
+                _wait_stable(full, 3.0)
+                req = _read_request(full) if name.lower().endswith(".json") else {}
+                ev = {"name": name, "path": full, "dir": dirpath, "request": req,
+                      "file": req.get("file") or "", "tool": req.get("tool") or ""}
+                _fire(rule, name, "", "file-appear", ev=ev, once_per=name)
+        except Exception:
+            log("[%s] 文件门断线，2 秒后重连：%s"
+                % (rule["id"], traceback.format_exc(limit=1).replace("\n", " ")))
+            for h in (handle, getattr(ov, "hEvent", None) if ov else None):
+                try:
+                    if h is not None:
+                        h.Close()
+                except Exception:
+                    pass
+            handle = None
+            ov = None
+            time.sleep(2)
+    for h in (handle, getattr(ov, "hEvent", None) if ov else None):
+        try:
+            if h is not None:
+                h.Close()
+        except Exception:
+            pass
+
+
 def _names_of(kind):
     return sorted({n for r in _RULES if r["type"] == kind for n in r["names"]})
 
@@ -557,10 +892,21 @@ def validate_rules(rules):
         w = r.get("when") or {}
         if not isinstance(w, dict):
             return "第 %d 条 when 不是对象" % n
-        if w.get("type") not in ("process-start", "process-stop"):
-            return "第 %d 条 when.type 只能是 process-start 或 process-stop" % n
-        if not str(w.get("name") or "").strip():
-            return "第 %d 条缺 when.name（哪个程序）" % n
+        wt = w.get("type")
+        if wt in ("process-start", "process-stop"):
+            if not str(w.get("name") or "").strip():
+                return "第 %d 条缺 when.name（哪个程序）" % n
+        elif wt == "file-appear":
+            d = str(w.get("dir") or "").strip()
+            if not d:
+                return "第 %d 条文件门缺 when.dir（要盯哪个目录）" % n
+            if ".." in d:
+                return "第 %d 条 when.dir 里不许有 ..，请写完整路径" % n
+            if not os.path.isdir(d.replace("{here}", KIT)):
+                return "第 %d 条 when.dir 目录不存在：%s" % (n, d)
+        else:
+            return ("第 %d 条 when.type 只能是 process-start / process-stop / file-appear"
+                    % n)
         acts = r.get("then")
         if not isinstance(acts, list) or not acts:
             return "第 %d 条没有 then 动作" % n
@@ -568,9 +914,14 @@ def validate_rules(rules):
             if not isinstance(a, dict):
                 return "第 %d 条的动作不是对象" % n
             t = a.get("type")
-            if t not in ("run", "launch", "poke-guard", "log"):
-                return ("第 %d 条动作类型不认识：%r（只支持 launch / run / poke-guard / log）"
-                        % (n, t))
+            if t not in ("run", "launch", "poke-guard", "log", "run-tool", "reply"):
+                return ("第 %d 条动作类型不认识：%r"
+                        "（支持 launch / run / run-tool / reply / poke-guard / log）" % (n, t))
+            if t == "run-tool":
+                tid = str(a.get("tool") or "").strip()
+                if tid and not find_tool(tid):
+                    return ("第 %d 条 run-tool 的工具 %r 没登记在 tools.json"
+                            "（先登记才能用，这是红线）" % (n, tid))
             if t == "launch":
                 exe = a.get("exe")
                 if not isinstance(exe, str) or not exe.strip():
@@ -921,6 +1272,9 @@ def _payload():
         "rule_ids": [r["id"] for r in _RULES],
         "recent": recent,
         "heartbeat": hb,
+        "here": KIT,
+        "inbox": INBOX,
+        "outbox": OUTBOX,
     }
 
 
@@ -1007,6 +1361,16 @@ def start_api():
                             "file": EVT})
             elif path == "/api/procs":
                 self._send({"ok": True, "names": list_procs()})
+            elif path == "/api/tools":
+                # 工具白名单（只读）：界面上"用哪个工具"就从这里选
+                try:
+                    ts = [{"id": t.get("id"), "name": t.get("name") or t.get("id"),
+                           "exe": t.get("exe"), "acceptsFile": bool(t.get("acceptsFile")),
+                           "why": t.get("why") or ""} for t in load_tools()]
+                except Exception as e:
+                    self._send({"ok": False, "err": "白名单读不了：%r" % (e,)}, 500)
+                    return
+                self._send({"ok": True, "rules": [], "tools": ts, "file": TOOLS})
             elif path == "/api/apps":
                 # 可启动的程序清单（索引）：搜名字/路径，点一下就能绑
                 try:
@@ -1143,6 +1507,13 @@ def _sweep_on_start(rule):
             pass
 
 
+def _file_sig(rules):
+    """文件门的"监听对象签名"：改动作不用重启门，换目录/换过滤才需要。"""
+    return tuple(sorted((r["id"], str(r["when"].get("dir") or ""),
+                         str(r["when"].get("filter") or "*"))
+                        for r in rules if r["type"] == "file-appear"))
+
+
 def reload_rules():
     """重读规则表并（必要时）重建订阅。
 
@@ -1157,10 +1528,12 @@ def reload_rules():
     global _RULES
     kinds = ("process-start", "process-stop")
     old_names = {k: tuple(_names_of(k)) for k in kinds}
+    old_files = _file_sig(_RULES)
     _RULES = load_rules()
     new_names = {k: tuple(_names_of(k)) for k in kinds}
+    new_files = _file_sig(_RULES)
 
-    if old_names == new_names and _MODE["using"] == "wmi":
+    if old_names == new_names and old_files == new_files and _MODE["using"] == "wmi":
         log("规则已更新：%d 条（%s），监听对象没变，订阅沿用（不重建，不碰配额）"
             % (len(_RULES), "、".join(r["id"] for r in _RULES) or "无"))
         _beat()
@@ -1185,8 +1558,13 @@ def reload_rules():
                 threading.Thread(target=_sub_worker, args=(kind, gen), daemon=True,
                                  name="sub-" + kind).start()
     for r in _RULES:
-        threading.Thread(target=_sweep_on_start, args=(r,), daemon=True,
-                         name="sweep-" + r["id"]).start()
+        if r["type"] == "file-appear":
+            # 文件门不吃 WMI 额度，走系统目录通知，单独一条线程盯一个目录。
+            threading.Thread(target=_file_worker, args=(r, gen), daemon=True,
+                             name="file-" + r["id"]).start()
+        else:
+            threading.Thread(target=_sweep_on_start, args=(r,), daemon=True,
+                             name="sweep-" + r["id"]).start()
     log("规则已装载：%d 条（%s），模式=%s"
         % (len(_RULES), "、".join(r["id"] for r in _RULES) or "无", _MODE["using"]))
     _beat()
@@ -1423,6 +1801,10 @@ def _acts_brief(acts):
             out.append("启动 " + os.path.basename(str(a.get("exe") or "?")))
         elif t == "log":
             out.append("记日志「%s」" % (a.get("text") or ""))
+        elif t == "run-tool":
+            out.append("执行工具「%s」" % (a.get("tool") or "按申请单"))
+        elif t == "reply":
+            out.append("回执「%s」" % (a.get("text") or ""))
         else:
             out.append(str(t))
     return "、".join(out) or "(无)"
@@ -1519,6 +1901,78 @@ def cmd_bind_bat(a):
     return cmd_bind(a)
 
 
+def cmd_bind_file(a):
+    """--bind-file DIR：开一道文件门。
+
+    这道门不走 WMI（用的是系统目录通知），所以**不吃订阅额度** ——
+    想开多少道文件门都行，这是"多开几道门"最省的路。
+    """
+    d = os.path.abspath((a.bind_file or "").strip().strip('"').replace("{here}", KIT))
+    if not d:
+        print("要给目录，例如 --bind-file E:\\event-bell\\inbox")
+        return 2
+    if not os.path.isdir(d):
+        try:
+            os.makedirs(d, exist_ok=True)
+            print("目录原本不存在，已新建：" + d)
+        except Exception as e:
+            print("目录不存在且建不了：%s（%s）" % (d, e))
+            return 2
+
+    filt = (a.filter or "*").strip() or "*"
+    act = {"type": a.act or "run-tool"}
+    if act["type"] == "run-tool":
+        if a.tool:
+            act["tool"] = a.tool.strip()
+        # 不写 tool 也合法：由申请单里的 tool 字段决定（一扇总门分派多种工具）。
+        # 工具最终仍要过 tools.json 白名单，AI 编一个没登记的名字只会被拒 + 记审计。
+    elif act["type"] == "launch":
+        if not a.exe:
+            print("--act launch 要配 --exe \"程序完整路径\"")
+            return 2
+        act["exe"] = a.exe.strip().strip('"')
+        if a.args:
+            act["args"] = a.args
+    elif act["type"] == "run":
+        if not a.cmd:
+            print("--act run 要配 --cmd \"命令\"")
+            return 2
+        act["cmd"] = split_cmd(a.cmd)
+    elif act["type"] == "log":
+        act["text"] = a.text or ("%s 里来了新文件" % os.path.basename(d))
+    elif act["type"] == "reply":
+        act["text"] = a.text or "收到"
+
+    base = "".join(c if c.isalnum() else "-"
+                   for c in os.path.basename(d).lower()).strip("-") or "door"
+    rid = (a.id or "").strip() or ("file-" + base)
+    rule = {"id": rid,
+            "when": {"type": "file-appear", "dir": d, "filter": filt},
+            "then": [act],
+            "debounceSec": max(1, int(a.debounce or 3))}
+    if a.why:
+        rule["why"] = a.why
+
+    rs = read_raw().get("rules") or []
+    i = next((k for k, r in enumerate(rs) if r.get("id") == rid), -1)
+    if i >= 0:
+        rs[i] = rule
+        verb = "已更新门"
+    else:
+        rs.append(rule)
+        verb = "已新开一道门"
+    bad = validate_rules(rs)
+    if bad:
+        print("没写进去：" + bad)
+        return 2
+    write_rules(rs)
+    live = reload_via_api()
+    print("%s %s：%s 里一出现 %s → %s%s"
+          % (verb, rid, d, filt, _acts_brief([act]),
+             "（已通知在跑的监听重载）" if live else "（监听没在跑，下次起时生效）"))
+    return 0
+
+
 def cmd_rm(rid):
     """删一盏铃。"""
     rs = read_raw().get("rules") or []
@@ -1598,8 +2052,14 @@ def main():
                     help="配合 --bind：命令行必须含这个子串才算（多实例进程必填）")
     ap.add_argument("--bind-bat", dest="bind_bat", default=None, metavar="PATH",
                     help="挂一盏铃盯一个批处理（自动翻译成 cmd.exe + 文件名）")
+    ap.add_argument("--bind-file", dest="bind_file", default=None, metavar="DIR",
+                    help="开一道文件门：这个目录里一有新文件就响（不占 WMI 额度）")
+    ap.add_argument("--filter", default="*", metavar="GLOB",
+                    help="配合 --bind-file：只认这些文件名，如 *.json 或 *.csv|*.xlsx")
+    ap.add_argument("--tool", default=None, metavar="TOOL_ID",
+                    help="配合 --act run-tool：tools.json 里登记的工具 id")
     ap.add_argument("--act", default="poke-guard",
-                    choices=["poke-guard", "launch", "run", "log"],
+                    choices=["poke-guard", "launch", "run", "log", "run-tool", "reply"],
                     help="配合 --bind：然后做什么（默认叫醒守护）")
     ap.add_argument("--exe", default=None,
                     help="配合 --act launch：要启动的程序完整路径")
@@ -1632,6 +2092,8 @@ def main():
         return cmd_bind(a)
     if a.bind_bat:
         return cmd_bind_bat(a)
+    if a.bind_file:
+        return cmd_bind_file(a)
     if a.rm_id:
         return cmd_rm(a.rm_id)
     if a.try_id:
