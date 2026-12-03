@@ -1184,14 +1184,30 @@ def reload_rules():
 
 
 # ------------------------------------------------------------------ 单实例 / 启停
+_MUTEX_HANDLE = None
+
+
 def acquire_lock():
+    """单实例锁。拿到 True，别人已经拿着 False。
+
+    2026-12-04 修：原来用 `ctypes.windll.kernel32` + `GetLastError()`，那个组合**读不准**
+    （ctypes 默认不保存 last error），结果两个监听能同时跑：第二个照样去订 WMI、照样写日志，
+    只是健康端口抢不到 —— 白白多占一份订阅额度，配额紧张时正是压死骆驼的那根草。
+    现在用 `WinDLL(use_last_error=True)` + `get_last_error()`，并且把句柄存起来不让它被回收。
+    """
+    global _MUTEX_HANDLE
     if os.name != "nt":
         return True
     try:
         import ctypes
-        k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         h = k32.CreateMutexW(None, False, MUTEX)
-        return bool(h) and k32.GetLastError() != 183
+        if not h:
+            return True                     # 连锁都建不了：别拦着启动
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            return False
+        _MUTEX_HANDLE = h                   # 存住，别让句柄被回收掉
+        return True
     except Exception:
         return True
 
