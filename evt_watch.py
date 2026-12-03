@@ -273,11 +273,20 @@ def _fire(rule, name, pid, kind, force=False):
 _SUBS = {"process-start": None, "process-stop": None}
 _GEN = {"v": 0}
 # 两种模式：wmi（真事件，CPU≈0）/ poll（默认 5 秒枚举一次，约 10 毫秒/次）。
-# 为什么要有 poll：WMI 对单用户的**并发异步订阅**有配额上限，本机实测 **5 个**
-# （第 6 个报"配额违规" -2147217300）。这台机器的上限值在注册表
-# `HKLM\SOFTWARE\Microsoft\WBEM\CIMOM` 的 `Max Async Result Queue Size`（本机是 1）。
-# 5 个够用：真正"挂很多铃"靠的是**一份订阅匹配很多条规则**，不是很多份订阅。
-# 但历史上订阅泄漏过（旧版一规则一订阅、reload 不 Cancel），把 5 个全占满 → 一订阅都建不起来。
+# 为什么要有 poll：WMI 对单用户的**并发异步订阅**有配额，默认只够挂 8~9 个，
+# 第 10 个就报"配额违规" -2147217300（0x8004106C）。
+#
+#   真正的旋钮**不是**注册表 `HKLM\SOFTWARE\Microsoft\WBEM\CIMOM` 里的
+#   `Max Async Result Queue Size`（那个管异步结果队列，默认 1，改了没用，实测过）。
+#   是 root 命名空间的 `__ArbitratorConfiguration`：
+#       PollingMemoryPerUser = 5,000,000（5 MB）   ← 卡的就是它
+#   而 WITHIN n 的查询在 WMI 内部按"轮询指令"跑，每条订阅约吃 0.7 MB，
+#   5 MB ÷ 0.7 ≈ 7，加上残留正好 8~9 个。
+#   把 PerUser 提到 50 MB / Total 提到 500 MB → 实测可挂 79 个，且**热生效**（不用重启服务）。
+#   现成脚本：fix-kit\set-wmi-quota.cmd（双击提权，自动备份 + 改 + 自测）。
+#
+# 但 8~9 个本来就够：真正"挂很多铃"靠的是**一份订阅匹配很多条规则**，不是很多份订阅。
+# 历史上订阅泄漏过（旧版一规则一订阅、reload 不 Cancel），把额度全占满 → 一订阅都建不起来。
 # 现在版本已修（按 kind 各一份 + reload 先 Cancel）。万一还是抢不到，就降级轮询，功能不少。
 # 间隔可在 events.json 顶层用 pollSec 改；降级时只多花约 1% CPU / 5 秒。
 _MODE = {"using": "wmi", "poll_sec": 5.0}
@@ -465,10 +474,11 @@ def _sub_worker(kind, gen):
             if "超时" in msg or "timeout" in msg.lower():
                 continue                        # 60 秒没事件 = 一切正常
             if "配额" in msg:
-                # WMI 并发订阅上限到了（本机实测 5 个）。多半是历史泄漏的订阅还没被回收。
+                # WMI 并发订阅的轮询内存用完了（默认约 8~9 个）。多半是历史泄漏的订阅还没被回收。
                 # 不硬抢、不纠缠：降级轮询，功能一样，只是慢几秒。
-                log("[%s] WMI 报配额违规（单用户并发订阅上限，本机实测 5 个），改为轮询" % kind)
-                _switch_to_poll("WMI 配额违规：并发订阅已满（本机上限 5；重启电脑或重启 WMI 服务可清空）")
+                log("[%s] WMI 报配额违规（并发订阅额度约 8~9 个，多半是泄漏的订阅没回收），改为轮询" % kind)
+                _switch_to_poll("WMI 配额违规：并发订阅额度已满（默认约 8~9 个；"
+                                "想加大跑 fix-kit\\set-wmi-quota.cmd，或重启 WMI 服务清空）")
                 break
             fails += 1
             log("[%s] 订阅断了（第 %d 次），%d 秒后重建：%s"
