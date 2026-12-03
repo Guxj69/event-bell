@@ -1,0 +1,16 @@
+# 运行时产物
+logs/
+__pycache__/
+*.py[cod]
+
+# 本机状态（心跳、停止标志、pid）
+.evt-watch.*
+
+# 规则表的临时写入文件
+events.json.tmp
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+.DS_Store

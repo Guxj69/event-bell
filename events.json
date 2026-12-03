@@ -1,0 +1,31 @@
+{
+  "_说明": [
+    "事件触发器规则表（由 evt_watch.py 执行）。一句话：某个程序一启动/一退出，就去做约定的事。",
+    "「就象在门上挂了一个铃，门一开，铃就响。」轮询是隔一会儿去推一下门，这个是门一动就响。",
+    "下面这条是示例，可以改也可以删。最简单的改法：跑 python evt_watch.py --open，在网页上点。",
+    "when.type：process-start（启动）/ process-stop（退出）",
+    "when.name：exe 名，不区分大小写；多个用 | 分隔，如 \"node.exe|python.exe\"",
+    "when.cmdlineHas：可选。命令行里必须含这个子串才算 —— node.exe 这类多实例进程必须写，否则会误触发",
+    "when.fireOnStart：可选。监听起来时若目标已在跑，补触发一次（抓'开机那一次'靠它）",
+    "then.type：run（起一条命令）/ poke-guard（叫醒本机守护立刻巡检）/ log（只记一行）",
+    "then.cmd 里 {pyw} 换成 pythonw 全路径、{here} 换成脚本目录",
+    "debounceSec：同一条规则多少秒内不重复触发，默认 30",
+    "pollSec：顶层可选项。只在 WMI 抢不到、降级成轮询时才用到，默认 5 秒（1~600）",
+    "改完这个文件：python evt_watch.py --open 在界面上改（自动生效），或 curl 127.0.0.1:47323/reload"
+  ],
+  "pollSec": 5,
+  "rules": [
+    {
+      "id": "notepad-started",
+      "when": {
+        "type": "process-start",
+        "name": "notepad.exe"
+      },
+      "then": [
+        { "type": "log", "text": "记事本打开了 —— 这条只是示例，说明规则长什么样" }
+      ],
+      "debounceSec": 30,
+      "why": "示例：记事本一启动就在日志里记一笔。确认能跑通之后可以删掉它"
+    }
+  ]
+}

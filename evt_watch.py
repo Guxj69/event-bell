@@ -1,0 +1,1186 @@
+# -*- coding: utf-8 -*-
+"""事件触发器：某个程序一启动 / 一退出，就去做约定的事。
+
+为什么要有它（2026-12-03 老板的两句话）：
+  「就象在门上挂了一个铃，门一开，铃就响。」
+  「事先知道哪个程序发生运行，事先绑定这个程序与程序一起运行的触发器。」
+
+它和轮询的区别，就是"门铃"和"隔一会儿去推一下门"的区别：
+  - 轮询：不知道什么时候会发生，只能每 N 秒问一遍 —— 慢的等满周期，快的白问。
+  - 本文件：向 Windows 订阅"有新进程了 / 有进程退了"，然后**阻塞等待**。
+    等待期间 CPU 接近 0（进程挂在系统调用上，不是在转圈）。
+
+三条设计取舍：
+  1. **不改别人的程序**。靠 Windows 自己的进程通知（WMI __InstanceCreationEvent /
+     __InstanceDeletionEvent），不往 OMB 的 app.asar 里塞东西 —— 那样一升级就没了。
+  2. **不需要开机自启**。它自己登记在 services.json，跟着 OMB 起来；OMB 一起它就在岗。
+  3. **失败只记日志**。任何一条规则出错都不许把监听搞停，更不许拦 OMB。
+
+用法（★ = 常用）：
+  ★ python evt_watch.py --daemon            常驻（无窗口；可交给启动器拉起）
+  ★ python evt_watch.py --open              在浏览器里打开界面（改规则最直观）
+  ★ python evt_watch.py --list [--json]     看现有规则（--json 便于程序解析）
+  ★ python evt_watch.py --bind X.exe        挂一盏铃：X.exe 一启动 → 叫醒守护
+      --bind X.exe --act run --cmd "命令"    → 改成一启动就跑这条命令
+      --bind X.exe --stop-event --act log    → 改成退出时记一笔
+      --bind node.exe --cmdline freellmapi   → 只认命令行含该词的（多实例进程必填）
+  ★ python evt_watch.py --rm RULE_ID        删一盏铃
+    python evt_watch.py --try RULE_ID       试跑（执行动作，不用真等事件）
+    python evt_watch.py --status            状态：规则几条、模式、最近触发
+    python evt_watch.py --stop / --restart  停 / 重启常驻进程
+    python evt_watch.py --check             只检查规则表写对了没有
+    python evt_watch.py --selftest          自测：起个子进程看能不能抓到
+    python evt_watch.py --watch NAME        临时盯一个 exe（不写规则，调试用）
+
+HTTP（只听 127.0.0.1）：
+    GET  /              可视化界面（evt_ui.html）
+    GET  /health        报活
+    GET  /api/rules     整张规则表
+    GET  /api/procs     在跑的进程名（给"选程序"用）
+    POST /api/save      整表保存 → 立刻生效
+    POST /api/try       试跑
+    GET  /reload        重读磁盘上的规则表
+"""
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+KIT = os.path.dirname(os.path.abspath(__file__))
+# 数据放在哪：默认跟脚本同目录（这样拷到任何机器都能直接跑）。
+# 本机历史原因把心跳/停止标志放在 ~/.openmausbot，所以两处都兼容：
+#   有 EVT_STATE_DIR   → 用它
+#   没有但 ~/.openmausbot 存在 → 用它（本机现状，行为不变）
+#   都没有             → 用脚本目录
+_STATE_DIR = (os.environ.get("EVT_STATE_DIR")
+              or (os.path.expanduser("~/.openmausbot")
+                  if os.path.isdir(os.path.expanduser("~/.openmausbot")) else KIT))
+OMB = _STATE_DIR
+EVT = os.environ.get("OMB_EVENTS") or os.path.join(KIT, "events.json")
+LOG = os.environ.get("EVT_LOG") or os.path.join(KIT, "logs", "events.log")
+HB = os.path.join(_STATE_DIR, ".evt-watch.heartbeat")
+STOP = os.path.join(_STATE_DIR, ".evt-watch.stop")
+STATE = os.path.join(_STATE_DIR, ".evt-watch.state.json")
+UI = os.path.join(KIT, "evt_ui.html")         # 可视化界面（单文件，无外网依赖）
+MUTEX = "Local\\OMB-Evt-Watch"
+API_PORT = int(os.environ.get("OMB_EVT_API") or 47323)
+GUARD_PORT = int(os.environ.get("OMB_GUARD_API") or 47322)
+WMI_TIMEOUT_MS = 60000          # 等事件的最长时间；到点没事件就继续等（说明一切正常）
+DETACHED = 0x00000008 | 0x00000200
+BREAKAWAY = 0x01000000
+
+_START = {"at": None, "ts": 0.0}
+_RECENT = []                    # 最近 20 次触发，给 /health 看
+_LOCK = threading.Lock()
+
+
+def log(msg):
+    line = "%s  %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def _pyw():
+    """挑一个 pythonw 来跑子进程。优先当前解释器改后缀。"""
+    exe = sys.executable or ""
+    if exe.lower().endswith("python.exe"):
+        cand = exe[:-len("python.exe")] + "pythonw.exe"
+        if os.path.exists(cand):
+            return cand
+    if exe.lower().endswith("pythonw.exe"):
+        return exe
+    return exe
+
+
+def load_rules():
+    """读规则表。坏一条不影响别的条；坏到没法读就返回空表（不崩）。"""
+    try:
+        with open(EVT, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception as e:
+        log("规则表读不了：%r（监听会空转，但不影响系统）" % (e,))
+        return []
+    # 顶层 pollSec：只在降级到轮询时用到。默认 5 秒。
+    # 为什么不一秒一次：一秒一次肉眼看不见收益（人不会在 1 秒内察觉），却让 CPU 一直有小动作，
+    # 360 也更容易盯上"频繁扫进程表"的程序。5 秒是"够快且不吵"的折中。
+    try:
+        _ps = float(cfg.get("pollSec") or 0)
+        if 1.0 <= _ps <= 600:
+            _MODE["poll_sec"] = _ps
+    except Exception:
+        pass
+    out = []
+    for i, r in enumerate(cfg.get("rules") or []):
+        if not isinstance(r, dict):
+            continue
+        w = r.get("when") or {}
+        typ = str(w.get("type") or "").strip()
+        name = str(w.get("name") or "").strip()
+        if typ not in ("process-start", "process-stop") or not name:
+            log("第 %d 条规则缺 when.type / when.name，跳过" % (i + 1))
+            continue
+        acts = r.get("then") or []
+        if not isinstance(acts, list) or not acts:
+            log("规则 %s 没有 then 动作，跳过" % (r.get("id") or i + 1))
+            continue
+        out.append({
+            "id": str(r.get("id") or ("rule-%d" % (i + 1))),
+            "type": typ,
+            "names": [x.strip().lower() for x in name.split("|") if x.strip()],
+            "cmdlineHas": (str(w.get("cmdlineHas") or "").strip().lower() or None),
+            "then": acts,
+            "debounce": float(r.get("debounceSec") or 30),
+            "fireOnStart": bool(w.get("fireOnStart") or r.get("fireOnStart")),
+            "why": r.get("why") or "",
+        })
+    return out
+
+
+# ------------------------------------------------------------------ 动作
+def _fill(cmd):
+    pyw = _pyw()
+    return [str(x).replace("{pyw}", pyw).replace("{here}", KIT) for x in cmd]
+
+
+def poke_guard(who="evt"):
+    try:
+        s = socket.create_connection(("127.0.0.1", GUARD_PORT), 1.5)
+        try:
+            s.sendall(("GET /poke?who=%s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n"
+                       % who).encode("utf-8"))
+            s.recv(160)
+        finally:
+            s.close()
+        return True
+    except OSError:
+        return False
+
+
+def run_action(a, rule_id, ev):
+    """执行一个动作。任何异常都只记日志 —— 监听不能因为一条动作挂了就停。"""
+    if not isinstance(a, dict):
+        return
+    typ = str(a.get("type") or "").strip()
+    if typ == "run":
+        cmd = a.get("cmd") or []
+        if not cmd:
+            log("[%s] run 动作没写 cmd，跳过" % rule_id)
+            return
+        cmd = _fill(cmd)
+        cwd = str(a.get("cwd") or KIT).replace("{here}", KIT)
+        try:
+            kw = dict(cwd=cwd, close_fds=True, stdin=subprocess.DEVNULL,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                subprocess.Popen(cmd, creationflags=DETACHED | BREAKAWAY, **kw)
+            except OSError:
+                subprocess.Popen(cmd, creationflags=DETACHED, **kw)
+            log("[%s] 已执行：%s" % (rule_id, " ".join(cmd)))
+        except Exception:
+            log("[%s] 执行失败：%s" % (rule_id, traceback.format_exc(limit=1).replace("\n", " ")))
+    elif typ == "poke-guard":
+        ok = poke_guard(str(a.get("who") or rule_id))
+        log("[%s] 叫醒守护：%s" % (rule_id, "已收到" if ok else "没回应（守护没在跑）"))
+    elif typ == "log":
+        log("[%s] %s" % (rule_id, a.get("text") or "(空)"))
+    else:
+        log("[%s] 不认识的动作类型 %r，跳过" % (rule_id, typ))
+
+
+# ------------------------------------------------------------------ 监听
+def _matches(rule, name, cmdline):
+    """这条规则认不认这个进程。name 必须中一个；写了 cmdlineHas 就还得含那个串。
+
+    统一收 (name, cmdline) 两个字符串，不依赖具体来源（WMI 实例 / psutil / 手填），
+    这样"事件模式"和"轮询模式"能共用一套匹配逻辑。
+    """
+    if str(name or "").lower() not in rule["names"]:
+        return False
+    need = rule["cmdlineHas"]
+    if need and need not in str(cmdline or "").lower():
+        return False
+    return True
+
+
+_LAST = {}          # rule_id -> 上次触发时间（去抖）
+
+
+def _fire(rule, name, pid, kind, force=False):
+    now = time.time()
+    with _LOCK:
+        last = _LAST.get(rule["id"], 0.0)
+        if not force and now - last < rule["debounce"]:
+            return
+        _LAST[rule["id"]] = now
+    log("[%s] 触发（%s）：%s PID=%s" % (rule["id"], kind, name, pid))
+    with _LOCK:
+        _RECENT.append({"rule": rule["id"], "name": str(name), "pid": str(pid),
+                        "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+        del _RECENT[:-20]
+    for a in rule["then"]:
+        try:
+            run_action(a, rule["id"], None)
+        except Exception:
+            log("[%s] 动作异常：%s" % (rule["id"], traceback.format_exc(limit=1).replace("\n", " ")))
+    _beat()
+
+
+# 订阅是稀缺资源：WMI 对单用户的并发订阅有配额，超了直接抛"配额违规"
+# （-2147217300）。所以**同类型的所有规则共用一个订阅**（用 OR 拼 name），
+# 全进程最多 2 个订阅；重载时先把旧订阅 Cancel 掉再建新的，绝不累积。
+_SUBS = {"process-start": None, "process-stop": None}
+_GEN = {"v": 0}
+# 两种模式：wmi（真事件，CPU≈0）/ poll（默认 5 秒枚举一次，约 10 毫秒/次）。
+# 为什么要有 poll：WMI 对单用户的**并发异步订阅**有配额上限，本机实测 **5 个**
+# （第 6 个报"配额违规" -2147217300）。这台机器的上限值在注册表
+# `HKLM\SOFTWARE\Microsoft\WBEM\CIMOM` 的 `Max Async Result Queue Size`（本机是 1）。
+# 5 个够用：真正"挂很多铃"靠的是**一份订阅匹配很多条规则**，不是很多份订阅。
+# 但历史上订阅泄漏过（旧版一规则一订阅、reload 不 Cancel），把 5 个全占满 → 一订阅都建不起来。
+# 现在版本已修（按 kind 各一份 + reload 先 Cancel）。万一还是抢不到，就降级轮询，功能不少。
+# 间隔可在 events.json 顶层用 pollSec 改；降级时只多花约 1% CPU / 5 秒。
+_MODE = {"using": "wmi", "poll_sec": 5.0}
+
+
+def _switch_to_poll(reason=""):
+    if _MODE["using"] == "poll":
+        return
+    _MODE["using"] = "poll"
+    log("切换为轮询模式（每 %.0f 秒枚举一次进程）：%s" % (_MODE["poll_sec"], reason))
+    threading.Thread(target=_poll_worker, args=(_GEN["v"],), daemon=True,
+                     name="poll").start()
+
+
+def _cmdline_of(pid):
+    try:
+        import psutil
+        return " ".join(psutil.Process(pid).cmdline())
+    except Exception:
+        return ""
+
+
+def _dispatch(kind, name, pid):
+    """轮询模式下的分派：把一条"进程变了"的消息发给匹配的规则。"""
+    cl = ""
+    if kind == "process-start":
+        # 只有真有规则要看命令行时才去取（每取一次约 1 毫秒）
+        low = str(name or "").lower()
+        if any(r["cmdlineHas"] for r in _RULES
+               if r["type"] == kind and low in r["names"]):
+            cl = _cmdline_of(pid)
+    for r in list(_RULES):
+        if r["type"] != kind:
+            continue
+        if _matches(r, name, cl):
+            _fire(r, name, pid, kind + "/poll")
+
+
+def _poll_worker(gen):
+    """轮询模式：每隔 poll_sec（默认 5 秒）枚举一次进程表，比对出"新来的"和"走了的"。
+
+    pid+name 一次约 10 毫秒（349 个进程），5 秒一次 ≈ 0.2% 单核，基本看不出来。
+    拿命令行是贵操作（160 毫秒全表），所以只在"名字命中了要看命令行"时才单独取。
+    """
+    import psutil
+    prev = {}
+    try:
+        for p in psutil.process_iter(["pid", "name"]):
+            prev[p.info["pid"]] = str(p.info.get("name") or "")
+    except Exception:
+        pass
+    while not os.path.exists(STOP) and _GEN["v"] == gen:
+        time.sleep(_MODE["poll_sec"])
+        try:
+            cur = {}
+            for p in psutil.process_iter(["pid", "name"]):
+                cur[p.info["pid"]] = str(p.info.get("name") or "")
+        except Exception as e:
+            log("枚举进程失败：%s" % str(e)[:80])
+            continue
+        for pid, nm in cur.items():
+            if pid not in prev:
+                _dispatch("process-start", nm, pid)
+        for pid, nm in prev.items():
+            if pid not in cur:
+                _dispatch("process-stop", nm, pid)   # 用上一轮记的名字，进程已经没了
+        prev = cur
+
+
+def _names_of(kind):
+    return sorted({n for r in _RULES if r["type"] == kind for n in r["names"]})
+
+
+def _make_sub(kind):
+    """给一种事件类型建一个订阅，条件里把该类型所有 exe 名用 OR 拼起来。"""
+    import win32com.client
+    names = _names_of(kind)
+    if not names:
+        return None
+    cls = ("__InstanceCreationEvent" if kind == "process-start"
+           else "__InstanceDeletionEvent")
+    where = " OR ".join("TargetInstance.Name='%s'" % n for n in names)
+    q = ("SELECT * FROM %s WITHIN 1 WHERE TargetInstance ISA 'Win32_Process' AND (%s)"
+         % (cls, where))
+    loc = win32com.client.Dispatch("WbemScripting.SWbemLocator")
+    svc = loc.ConnectServer(".", "root\\cimv2")
+    return svc.ExecNotificationQuery(q)
+
+
+def _sub_worker(kind, gen):
+    """一种事件类型一个线程：建订阅 → 阻塞等 → 分派给匹配的规则。
+
+    COM 每线程要自己初始化（pythoncom.CoInitialize），否则 NextEvent 会炸。
+    """
+    import pythoncom
+    pythoncom.CoInitialize()
+    sub = None
+    fails = 0
+    while not os.path.exists(STOP) and _GEN["v"] == gen:
+        try:
+            if sub is None:
+                sub = _make_sub(kind)
+                _SUBS[kind] = sub
+                if sub is None:
+                    break                       # 这类规则一条都没有，线程收工
+                fails = 0
+            ev = sub.NextEvent(WMI_TIMEOUT_MS)
+            try:
+                inst = ev.TargetInstance
+                nm = str(inst.Name or "")
+                try:
+                    cl = str(inst.CommandLine or "")
+                except Exception:
+                    cl = ""
+                pid = inst.ProcessId
+            except Exception:
+                continue
+            for r in list(_RULES):
+                if r["type"] != kind:
+                    continue
+                if _matches(r, nm, cl):
+                    _fire(r, nm, pid, kind)
+        except Exception as e:
+            msg = str(e)
+            if "超时" in msg or "timeout" in msg.lower():
+                continue                        # 60 秒没事件 = 一切正常
+            if "配额" in msg:
+                # WMI 并发订阅上限到了（本机实测 5 个）。多半是历史泄漏的订阅还没被回收。
+                # 不硬抢、不纠缠：降级轮询，功能一样，只是慢几秒。
+                log("[%s] WMI 报配额违规（单用户并发订阅上限，本机实测 5 个），改为轮询" % kind)
+                _switch_to_poll("WMI 配额违规：并发订阅已满（本机上限 5；重启电脑或重启 WMI 服务可清空）")
+                break
+            fails += 1
+            log("[%s] 订阅断了（第 %d 次），%d 秒后重建：%s"
+                % (kind, fails, min(30, 2 * fails), msg[:110]))
+            try:
+                if sub is not None:
+                    sub.Cancel()
+            except Exception:
+                pass
+            sub = None
+            _SUBS[kind] = None
+            time.sleep(min(30, 2 * fails))
+    try:
+        pythoncom.CoUninitialize()
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ 规则表读写 / 界面接口
+def read_raw():
+    """读整张规则表（原始形状）、写盘时保留 _说明 / pollSec 这些顶层字段。"""
+    try:
+        with open(EVT, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            return {"rules": []}
+        return d
+    except Exception:
+        return {"rules": []}
+
+
+def split_cmd(line):
+    """把一行命令切成参数数组。支持双引号包住带空格的路径。
+
+    为什么不用 shlex：Windows 路径里的反斜杠会被它当转义符吃掉。
+    这里只认一件事：**双引号里的空格不算分隔**，其余原样保留。
+    """
+    out, cur, q = [], [], False
+    for ch in str(line or ""):
+        if ch == '"':
+            q = not q
+            continue
+        if ch in " \t" and not q:
+            if cur:
+                out.append("".join(cur))
+                cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        out.append("".join(cur))
+    return out
+
+
+def validate_rules(rules):
+    """保存前把关。返回错误说明字符串；没问题返回 None。
+
+    宁可拒绝保存，也不要把一张坏表写进去 —— 写坏了监听下次就起不来了。
+    """
+    if not isinstance(rules, list):
+        return "rules 必须是数组"
+    if len(rules) > 200:
+        return "规则太多了（上限 200 条）"
+    seen = set()
+    for i, r in enumerate(rules):
+        n = i + 1
+        if not isinstance(r, dict):
+            return "第 %d 条不是对象" % n
+        rid = str(r.get("id") or "").strip()
+        if not rid:
+            return "第 %d 条缺 id" % n
+        if rid in seen:
+            return "id 重复：%s" % rid
+        if len(rid) > 60:
+            return "id 太长（%s）" % rid
+        seen.add(rid)
+        w = r.get("when") or {}
+        if not isinstance(w, dict):
+            return "第 %d 条 when 不是对象" % n
+        if w.get("type") not in ("process-start", "process-stop"):
+            return "第 %d 条 when.type 只能是 process-start 或 process-stop" % n
+        if not str(w.get("name") or "").strip():
+            return "第 %d 条缺 when.name（哪个程序）" % n
+        acts = r.get("then")
+        if not isinstance(acts, list) or not acts:
+            return "第 %d 条没有 then 动作" % n
+        for a in acts:
+            if not isinstance(a, dict):
+                return "第 %d 条的动作不是对象" % n
+            t = a.get("type")
+            if t not in ("run", "poke-guard", "log"):
+                return "第 %d 条动作类型不认识：%r（只支持 run / poke-guard / log）" % (n, t)
+            if t == "run":
+                cmd = a.get("cmd")
+                if isinstance(cmd, str):
+                    if not cmd.strip():
+                        return "第 %d 条 run 动作的 cmd 是空的" % n
+                elif not (isinstance(cmd, list) and all(isinstance(x, str) for x in cmd)):
+                    return "第 %d 条 run 动作的 cmd 必须是命令字符串或字符串数组" % n
+        try:
+            d = float(r.get("debounceSec") or 30)
+            if d < 1 or d > 86400:
+                return "第 %d 条 debounceSec 要在 1~86400 秒之间" % n
+        except Exception:
+            return "第 %d 条 debounceSec 不是数字" % n
+    return None
+
+
+def write_rules(rules):
+    """整表写回：先写临时文件再替换，避免写到一半断电把表留成半截。
+
+    顶层的 _说明 / pollSec 等字段原样保留 —— 界面只改 rules。
+    """
+    d = read_raw()
+    d["rules"] = rules
+    tmp = EVT + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(d, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, EVT)
+
+
+def list_procs():
+    """正在跑的进程名（去重、排序）。给"选程序"下拉用。
+
+    只用 pid+name 枚举（约 10 毫秒），不取命令行 —— 快，且够用。
+    """
+    try:
+        import psutil
+        names = set()
+        for p in psutil.process_iter(["name"]):
+            n = str(p.info.get("name") or "").strip()
+            if n:
+                names.add(n)
+        return sorted(names, key=str.lower)
+    except Exception:
+        return []
+
+
+# ------------------------------------------------------------------ 健康口
+def _payload():
+    hb = None
+    try:
+        with open(HB, encoding="ascii") as f:
+            hb = f.read().strip()
+    except Exception:
+        pass
+    with _LOCK:
+        recent = list(_RECENT)[-5:]
+    return {
+        "ok": True,
+        "name": "OMB-Evt-Watch",
+        "pid": os.getpid(),
+        "api_port": API_PORT,
+        "started": _START["at"],
+        "uptime_sec": (int(time.time() - _START["ts"]) if _START["ts"] else None),
+        "mode": _MODE["using"],
+        "rules": len(_RULES),
+        "rule_ids": [r["id"] for r in _RULES],
+        "recent": recent,
+        "heartbeat": hb,
+    }
+
+
+def start_api():
+    """只听 127.0.0.1 的门：给人看页面、给 bot 改规则、报活。
+
+    路由：
+      GET  /                 可视化界面（evt_ui.html）
+      GET  /health           报活（mode / 规则数 / 最近触发）
+      GET  /api/rules        当前整张规则表（原始形状，含 _说明 等顶层字段）
+      GET  /api/procs        正在跑的进程名（去重，给"选程序"用）
+      POST /api/save         整表保存 {rules:[...]} → 写盘 + 立刻重载
+      POST /api/try          试跑 {id} → 执行它的动作
+      GET  /reload           重读规则表（不写盘）
+
+    **为什么 POST 要查 Origin**：这个端口只要在本机谁都能连，浏览器里的任意网页也能
+    往 127.0.0.1 发 POST（CSRF）。所以只接受"自己页面发来的"或"没有 Origin 的"
+    （curl / bot 调用不带 Origin）。别的网页想偷偷改规则，一律 403。
+    """
+    try:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    except Exception:
+        return None
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, obj, code=200):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                pass
+
+        def _send_html(self, path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    body = f.read().encode("utf-8")
+            except Exception as e:
+                self._send({"ok": False, "err": "界面文件读不到：%r" % (e,)}, 500)
+                return
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception:
+                pass
+
+        def _origin_ok(self):
+            o = (self.headers.get("Origin") or "").strip().lower()
+            if not o or o == "null":
+                return True                     # curl / bot / 本机脚本
+            return o in ("http://127.0.0.1:%d" % API_PORT,
+                         "http://localhost:%d" % API_PORT)
+
+        def do_GET(self):
+            path = (self.path or "/").split("?")[0].rstrip("/") or "/"
+            if path in ("/health", "/status", "/ping"):
+                self._send(_payload())
+            elif path == "/":
+                self._send_html(UI)
+            elif path == "/api/rules":
+                self._send({"ok": True, "rules": read_raw().get("rules") or [],
+                            "file": EVT})
+            elif path == "/api/procs":
+                self._send({"ok": True, "names": list_procs()})
+            elif path == "/reload":
+                n = reload_rules()
+                self._send({"ok": True, "reloaded": n})
+            else:
+                self._send({"ok": False, "err": "unknown path"}, 404)
+
+        def do_POST(self):
+            path = (self.path or "/").split("?")[0].rstrip("/") or "/"
+            if not self._origin_ok():
+                self._send({"ok": False, "err": "只接受本机本页面发来的请求"}, 403)
+                return
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n) if n > 0 else b"{}"
+                body = json.loads(raw.decode("utf-8") or "{}")
+            except Exception as e:
+                self._send({"ok": False, "err": "请求体不是 JSON：%r" % (e,)}, 400)
+                return
+
+            if path == "/api/save":
+                rules = body.get("rules")
+                bad = validate_rules(rules)
+                if bad:
+                    self._send({"ok": False, "err": bad}, 400)
+                    return
+                try:
+                    write_rules(rules)
+                except Exception as e:
+                    self._send({"ok": False, "err": "写盘失败：%r" % (e,)}, 500)
+                    return
+                n2 = reload_rules()
+                log("规则表已从界面保存：%d 条（%s）"
+                    % (len(rules), "、".join(str(r.get("id")) for r in rules) or "空"))
+                self._send({"ok": True, "saved": len(rules), "loaded": n2})
+            elif path == "/api/try":
+                rid = str(body.get("id") or "")
+                try:
+                    rc = try_rule(rid)
+                except Exception as e:
+                    self._send({"ok": False, "err": str(e)[:200]}, 500)
+                    return
+                if rc == 0:
+                    self._send({"ok": True, "tried": rid})
+                else:
+                    self._send({"ok": False, "err": "没找到这条规则：%s" % rid}, 404)
+            else:
+                self._send({"ok": False, "err": "unknown path"}, 404)
+
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", API_PORT), H)
+    except OSError as e:
+        log("健康端口 %d 没开成（%s）" % (API_PORT, e))
+        return None
+    threading.Thread(target=srv.serve_forever, name="evt-api", daemon=True).start()
+    return srv
+
+
+def _beat():
+    """只有常驻进程才写心跳。--try 这种短命调用绝对不许碰它 ——
+    否则会把自己的 PID 写进去，下次 --status 就会误报"没在跑"。"""
+    if not _START["ts"]:
+        return
+    try:
+        with open(HB, "w", encoding="ascii") as f:
+            f.write(str(os.getpid()))
+        with open(STATE, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                       "rules": len(_RULES)}, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+_RULES = []
+
+
+def _sweep_on_start(rule):
+    """装载规则时补扫一次：目标进程"现在"已经在跑，就当作刚发生。
+
+    为什么需要（2026-12-03 实测发现）：evt-watch 由启动器在起 OMB 之后 5 秒左右拉起，
+    那时 OMB 早就启动了，process-start 事件已经过去 —— 订阅建于事件之后，抓不到。
+    补扫让"谁先起来"都不影响结果：铃晚挂上，也会先看一眼门开着没有。
+
+    规则里要显式写 "fireOnStart": true 才扫（默认不扫，免得每次重启监听都触发一遍）。
+    """
+    if not rule.get("fireOnStart") or rule["type"] != "process-start":
+        return
+    try:
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()
+        loc = win32com.client.Dispatch("WbemScripting.SWbemLocator")
+        svc = loc.ConnectServer(".", "root\\cimv2")
+        for nm in rule["names"]:
+            q = ("SELECT Name, ProcessId, CommandLine FROM Win32_Process "
+                 "WHERE Name='%s'" % nm)
+            try:
+                rows = svc.ExecQuery(q)
+            except Exception:
+                continue
+            for p in rows:
+                if _matches(rule, p.Name, getattr(p, "CommandLine", "") or ""):
+                    log("[%s] 装载时补扫：%s 已在运行（PID=%s），补触发一次"
+                        % (rule["id"], p.Name, p.ProcessId))
+                    _fire(rule, p.Name, p.ProcessId, "start-sweep", force=True)
+                    return
+    except Exception:
+        log("[%s] 装载补扫失败（不影响订阅）：%s"
+            % (rule["id"], traceback.format_exc(limit=1).replace("\n", " ")))
+    finally:
+        try:
+            import pythoncom
+            pythoncom.CoUninitialize()
+        except Exception:
+            pass
+
+
+def reload_rules():
+    """重读规则表并重建订阅。**先 Cancel 旧订阅再建新的** —— 不 Cancel 会累积订阅，
+    撞上 WMI 的订阅配额（实测报"配额违规"）。旧线程靠 gen 变化 + Cancel 自己退。
+    """
+    global _RULES
+    _GEN["v"] += 1
+    gen = _GEN["v"]
+    for k, s in list(_SUBS.items()):
+        try:
+            if s is not None:
+                s.Cancel()
+        except Exception:
+            pass
+        _SUBS[k] = None
+    _RULES = load_rules()
+    if _MODE["using"] == "poll":
+        # 已经在轮询模式：只换一代轮询线程（它读全局 _RULES，规则自动是新的）
+        threading.Thread(target=_poll_worker, args=(gen,), daemon=True,
+                         name="poll").start()
+    else:
+        for kind in ("process-start", "process-stop"):
+            if _names_of(kind):
+                threading.Thread(target=_sub_worker, args=(kind, gen), daemon=True,
+                                 name="sub-" + kind).start()
+    for r in _RULES:
+        threading.Thread(target=_sweep_on_start, args=(r,), daemon=True,
+                         name="sweep-" + r["id"]).start()
+    log("规则已装载：%d 条（%s），模式=%s"
+        % (len(_RULES), "、".join(r["id"] for r in _RULES) or "无", _MODE["using"]))
+    _beat()
+    return len(_RULES)
+
+
+# ------------------------------------------------------------------ 单实例 / 启停
+def acquire_lock():
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        h = k32.CreateMutexW(None, False, MUTEX)
+        return bool(h) and k32.GetLastError() != 183
+    except Exception:
+        return True
+
+
+def pid_alive(pid):
+    try:
+        import ctypes
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))  # type: ignore[attr-defined]
+        if h:
+            ctypes.windll.kernel32.CloseHandle(h)  # type: ignore[attr-defined]
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def read_pid():
+    try:
+        with open(HB, encoding="ascii") as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+
+def stop():
+    p = read_pid()
+    if p and pid_alive(p):
+        try:
+            with open(STOP, "w", encoding="ascii") as f:
+                f.write("stop")
+            log("收到 --stop，等它自己退")
+        except Exception:
+            pass
+        return 0
+    print("没有正在运行的监听")
+    return 3
+
+
+def status():
+    print("事件触发器状态")
+    p = read_pid()
+    if p and pid_alive(p):
+        try:
+            age = time.time() - os.path.getmtime(HB)
+        except Exception:
+            age = -1
+        print("  进程：PID %s，心跳 %.0f 秒前" % (p, age))
+    else:
+        print("  进程：没在跑")
+    try:
+        s = socket.create_connection(("127.0.0.1", API_PORT), 0.8)
+        s.close()
+        print("  健康端口：%d 在听" % API_PORT)
+    except OSError:
+        print("  健康端口：%d 没人听" % API_PORT)
+    rs = load_rules()
+    print("  规则：%d 条" % len(rs))
+    for r in rs:
+        print("    - %-16s %s  %s%s  去抖 %ds" % (
+            r["id"], r["type"], "|".join(r["names"]),
+            (" cmdline~" + r["cmdlineHas"]) if r["cmdlineHas"] else "", int(r["debounce"])))
+    try:
+        with open(LOG, encoding="utf-8") as f:
+            tail = [x for x in f.read().splitlines() if x.strip()][-6:]
+        if tail:
+            print("  最近日志：")
+            for x in tail:
+                print("    " + x)
+    except Exception:
+        pass
+    return 0
+
+
+def try_rule(rule_id):
+    """手动试跑一条规则：立刻执行它的 then 动作，不依赖真实事件。
+
+    用途：改完规则想知道"动作配对了没有"，不用真去重启那个程序。
+    """
+    rs = load_rules()
+    hit = [r for r in rs if r["id"] == rule_id]
+    if not hit:
+        print("没有这条规则：%s（现有：%s）" % (
+            rule_id, "、".join(r["id"] for r in rs) or "无"))
+        return 3
+
+    class _Fake:
+        Name = "(手动试跑)"
+        ProcessId = "-"
+        CommandLine = ""
+
+    _fire(hit[0], "(手动试跑)", "-", "manual", force=True)
+    print("已试跑 %s，去 logs\\events.log 看结果" % rule_id)
+    return 0
+
+
+def check():
+    rs = load_rules()
+    if not rs:
+        print("规则表是空的或读不了：" + EVT)
+        return 3
+    print("规则表 OK：%d 条" % len(rs))
+    for r in rs:
+        print("  %-16s %-14s %s%s" % (r["id"], r["type"], "|".join(r["names"]),
+                                      (" cmdline~" + r["cmdlineHas"]) if r["cmdlineHas"] else ""))
+        for a in r["then"]:
+            print("      → %s" % (a.get("type") if isinstance(a, dict) else a))
+    return 0
+
+
+def selftest():
+    """自测：订阅 python.exe，然后自己起一个子进程，看能不能抓到。"""
+    import pythoncom
+    import win32com.client
+    pythoncom.CoInitialize()
+    print("订阅进程创建事件（python.exe）…")
+    loc = win32com.client.Dispatch("WbemScripting.SWbemLocator")
+    svc = loc.ConnectServer(".", "root\\cimv2")
+    sub = svc.ExecNotificationQuery(
+        "SELECT * FROM __InstanceCreationEvent WITHIN 1 "
+        "WHERE TargetInstance ISA 'Win32_Process' AND TargetInstance.Name='python.exe'")
+    time.sleep(0.4)
+    t0 = time.time()
+    p = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(3)"])
+    try:
+        ev = sub.NextEvent(9000)
+        inst = ev.TargetInstance
+        print("✅ 抓到了：%s PID=%s，用时 %.1f 秒" % (inst.Name, inst.ProcessId, time.time() - t0))
+        ok = True
+    except Exception as e:
+        print("❌ 没抓到：%s" % str(e)[:120])
+        ok = False
+    try:
+        p.kill()
+    except Exception:
+        pass
+    return 0 if ok else 2
+
+
+def api_alive(port=None, timeout=0.8):
+    """端口通不通。不通 = 常驻进程没在跑。"""
+    try:
+        s = socket.create_connection(("127.0.0.1", port or API_PORT), timeout)
+        s.close()
+        return True
+    except OSError:
+        return False
+
+
+def reload_via_api(timeout=3.0):
+    """让**正在跑的**监听从磁盘重读规则。它没在跑就返回 False（不报错）。
+
+    为什么需要：--bind / 界面保存都是另一个进程写盘，常驻的那个不知道文件变了。
+    重载走 HTTP，比"重启监听"轻得多，不会丢订阅、也不会漏事件。
+    """
+    try:
+        s = socket.create_connection(("127.0.0.1", API_PORT), timeout)
+        try:
+            s.sendall(("GET /reload HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").encode("ascii"))
+            head = s.recv(200)
+        finally:
+            s.close()
+        return head.find(b"200") >= 0
+    except OSError:
+        return False
+
+
+def cmd_list(as_json=False):
+    """列规则。给 bot 读：as_json 一行一条，便于解析。"""
+    raw = read_raw()
+    rs = raw.get("rules") or []
+    if as_json:
+        print(json.dumps({"ok": True, "file": EVT, "count": len(rs), "rules": rs},
+                         ensure_ascii=False))
+        return 0
+    if not rs:
+        print("规则表是空的：" + EVT)
+        return 0
+    print("共 %d 条（%s）" % (len(rs), EVT))
+    for r in rs:
+        w = r.get("when") or {}
+        acts = r.get("then") or []
+        print("  %-22s %-14s %-22s → %s  [去抖 %ss]%s"
+              % (r.get("id"), w.get("type"), w.get("name"),
+                 _acts_brief(acts), r.get("debounceSec") or 30,
+                 "  补扫" if w.get("fireOnStart") else ""))
+        if w.get("cmdlineHas"):
+            print("  %-22s   只认命令行含 %r 的" % ("", w.get("cmdlineHas")))
+        if r.get("why"):
+            print("  %-22s   %s" % ("", r.get("why")))
+    return 0
+
+
+def _acts_brief(acts):
+    out = []
+    for a in acts or []:
+        t = a.get("type")
+        if t == "run":
+            c = a.get("cmd")
+            out.append("run " + (c if isinstance(c, str) else " ".join(c or [])))
+        elif t == "poke-guard":
+            out.append("叫醒守护")
+        elif t == "log":
+            out.append("记日志「%s」" % (a.get("text") or ""))
+        else:
+            out.append(str(t))
+    return "、".join(out) or "(无)"
+
+
+def cmd_bind(a):
+    """挂一盏铃（给 bot / 命令行用）。等价于在界面上填一遍表单。"""
+    name = (a.bind or "").strip()
+    if not name:
+        print("要给程序名，例如 --bind OpenMausBot.exe")
+        return 2
+    typ = "process-stop" if a.stop_event else "process-start"
+    when = {"type": typ, "name": name}
+    if a.cmdline:
+        when["cmdlineHas"] = a.cmdline
+    if typ == "process-start" and not a.no_sweep:
+        when["fireOnStart"] = True
+
+    act = {"type": a.act or "poke-guard"}
+    if act["type"] == "run":
+        if not a.cmd:
+            print("--act run 要配 --cmd \"命令\"")
+            return 2
+        act["cmd"] = split_cmd(a.cmd)
+    elif act["type"] == "log":
+        act["text"] = a.text or (name + (" 退出了" if a.stop_event else " 启动了"))
+    elif act["type"] == "poke-guard":
+        act["who"] = a.id or ""
+
+    rid = (a.id or "").strip() or _auto_id(name, typ, [r.get("id") for r in (read_raw().get("rules") or [])])
+    act["who"] = act.get("who") or rid
+
+    rule = {"id": rid, "when": when, "then": [act],
+            "debounceSec": max(1, int(a.debounce or 30))}
+    if a.why:
+        rule["why"] = a.why
+
+    rs = read_raw().get("rules") or []
+    i = next((k for k, r in enumerate(rs) if r.get("id") == rid), -1)
+    if i >= 0:
+        rs[i] = rule
+        verb = "已更新"
+    else:
+        rs.append(rule)
+        verb = "已新增"
+
+    bad = validate_rules(rs)
+    if bad:
+        print("没写进去：" + bad)
+        return 2
+    write_rules(rs)
+    live = reload_via_api()
+    print("%s规则 %s：%s 一%s → %s%s"
+          % (verb, rid, name, "退出" if a.stop_event else "启动",
+             _acts_brief([act]), "（已通知在跑的监听重载）" if live else "（监听没在跑，下次起时生效）"))
+    return 0
+
+
+def cmd_rm(rid):
+    """删一盏铃。"""
+    rs = read_raw().get("rules") or []
+    left = [r for r in rs if r.get("id") != rid]
+    if len(left) == len(rs):
+        print("没有这条规则：%s（现有：%s）"
+              % (rid, "、".join(str(r.get("id")) for r in rs) or "无"))
+        return 3
+    write_rules(left)
+    live = reload_via_api()
+    print("已删除 %s（剩 %d 条）%s" % (rid, len(left), "，已通知监听重载" if live else ""))
+    return 0
+
+
+def _auto_id(name, typ, existing):
+    """从程序名生成一个能读的 id，重名就加序号。"""
+    base = name.split("|")[0]
+    if base.lower().endswith(".exe"):
+        base = base[:-4]
+    base = "".join(c if (c.isalnum() or c in "-_") else "-" for c in base).strip("-").lower()
+    base = base or "rule"
+    base += "-stopped" if typ == "process-stop" else "-started"
+    if base not in existing:
+        return base
+    n = 2
+    while "%s-%d" % (base, n) in existing:
+        n += 1
+    return "%s-%d" % (base, n)
+
+
+# ------------------------------------------------------------------ 主流程
+def daemon():
+    if not acquire_lock():
+        log("已有监听在跑，本次退出（PID %s）" % (read_pid() or "?"))
+        return 3
+    try:
+        if os.path.exists(STOP):
+            os.remove(STOP)
+    except Exception:
+        pass
+    _START["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    _START["ts"] = time.time()
+    log("=" * 56)
+    log("事件监听启动 PID=%d，健康口 %d" % (os.getpid(), API_PORT))
+    try:
+        start_api()
+    except Exception:
+        log("健康端口异常：" + traceback.format_exc(limit=1).replace("\n", " "))
+    reload_rules()
+    while not os.path.exists(STOP):
+        time.sleep(2)
+    log("收到停止标志，监听退出")
+    _GEN["v"] += 1
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--daemon", action="store_true")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--stop", action="store_true")
+    ap.add_argument("--restart", action="store_true")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--watch", default=None, metavar="EXE")
+    ap.add_argument("--try", dest="try_id", default=None, metavar="RULE_ID",
+                    help="手动试跑一条规则（执行它的动作，不用等真事件）")
+    # ---- 给界面 / bot 用的增删改（不用重启监听，改完自动通知它重载）----
+    ap.add_argument("--list", dest="do_list", action="store_true",
+                    help="列出所有规则（加 --json 输出 JSON）")
+    ap.add_argument("--json", action="store_true", help="配合 --list：输出 JSON，便于程序解析")
+    ap.add_argument("--bind", default=None, metavar="EXE",
+                    help="挂一盏铃：这个程序一启动/退出就去做事")
+    ap.add_argument("--stop-event", dest="stop_event", action="store_true",
+                    help="配合 --bind：改成「退出时」而不是「启动时」")
+    ap.add_argument("--cmdline", default=None, metavar="SUB",
+                    help="配合 --bind：命令行必须含这个子串才算（多实例进程必填）")
+    ap.add_argument("--act", default="poke-guard", choices=["poke-guard", "run", "log"],
+                    help="配合 --bind：然后做什么（默认叫醒守护）")
+    ap.add_argument("--cmd", default=None, help="配合 --act run：要跑的命令")
+    ap.add_argument("--text", default=None, help="配合 --act log：日志里写什么")
+    ap.add_argument("--debounce", default=30, help="配合 --bind：多少秒内不重复（默认 30）")
+    ap.add_argument("--no-sweep", action="store_true",
+                    help="配合 --bind：监听起来时若已在跑，不补触发")
+    ap.add_argument("--why", default=None, help="配合 --bind：备注")
+    ap.add_argument("--id", default=None, help="配合 --bind：指定规则 id（不填自动生成）")
+    ap.add_argument("--rm", dest="rm_id", default=None, metavar="RULE_ID",
+                    help="删一盏铃")
+    ap.add_argument("--open", dest="do_open", action="store_true",
+                    help="在浏览器里打开可视化界面")
+    a = ap.parse_args()
+
+    if a.do_open:
+        import webbrowser
+        url = "http://127.0.0.1:%d/" % API_PORT
+        if not api_alive():
+            print("监听好像没在跑（%s 不通）。先 --daemon 起一个，或重启你的启动器。" % url)
+            return 3
+        webbrowser.open(url)
+        print("已在浏览器打开：" + url)
+        return 0
+    if a.do_list:
+        return cmd_list(a.json)
+    if a.bind:
+        return cmd_bind(a)
+    if a.rm_id:
+        return cmd_rm(a.rm_id)
+    if a.try_id:
+        return try_rule(a.try_id)
+    if a.check:
+        return check()
+    if a.selftest:
+        return selftest()
+    if a.stop:
+        return stop()
+    if a.status:
+        return status()
+    if a.restart:
+        stop()
+        time.sleep(2.5)
+        pyw = _pyw()
+        subprocess.Popen([pyw, os.path.abspath(__file__), "--daemon"],
+                         cwd=KIT, creationflags=DETACHED, close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+        print("已重启（新 PID 起来后看 --status）")
+        return 0
+    if a.watch:
+        # 临时盯一个 exe，打到控制台，方便调试规则
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()
+        loc = win32com.client.Dispatch("WbemScripting.SWbemLocator")
+        svc = loc.ConnectServer(".", "root\\cimv2")
+        sub = svc.ExecNotificationQuery(
+            "SELECT * FROM __InstanceCreationEvent WITHIN 1 "
+            "WHERE TargetInstance ISA 'Win32_Process' AND TargetInstance.Name='%s'" % a.watch)
+        print("盯着 %s，Ctrl+C 结束" % a.watch)
+        try:
+            while True:
+                ev = sub.NextEvent(600000)
+                print("%s  %s PID=%s" % (time.strftime("%H:%M:%S"), ev.TargetInstance.Name,
+                                         ev.TargetInstance.ProcessId))
+        except KeyboardInterrupt:
+            return 0
+    if a.daemon:
+        return daemon()
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
