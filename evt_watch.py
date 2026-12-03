@@ -1134,10 +1134,28 @@ def _sweep_on_start(rule):
 
 
 def reload_rules():
-    """重读规则表并重建订阅。**先 Cancel 旧订阅再建新的** —— 不 Cancel 会累积订阅，
-    撞上 WMI 的订阅配额（实测报"配额违规"）。旧线程靠 gen 变化 + Cancel 自己退。
+    """重读规则表并（必要时）重建订阅。
+
+    **2026-12-04 加的快路**：如果这次改的只是动作 / 备注 / 去抖，监听的那批 exe 名字
+    一点没变，那就**一个订阅都不用动** —— 订阅是"这批名字的创建/删除通知"，动作变了
+    只是在分派时读新的 `_RULES`。原来一律 Cancel+重建，而 Cancel 是异步的，额度紧张时
+    重建会直接撞"配额违规"，把好好的事件模式打成轮询（实测：改个备注就降级了）。
+
+    真要换名字时才重建：**先 Cancel 旧的再建新的** —— 不 Cancel 会累积订阅，撞配额。
+    旧线程靠 gen 变化 + Cancel 自己退。
     """
     global _RULES
+    kinds = ("process-start", "process-stop")
+    old_names = {k: tuple(_names_of(k)) for k in kinds}
+    _RULES = load_rules()
+    new_names = {k: tuple(_names_of(k)) for k in kinds}
+
+    if old_names == new_names and _MODE["using"] == "wmi":
+        log("规则已更新：%d 条（%s），监听对象没变，订阅沿用（不重建，不碰配额）"
+            % (len(_RULES), "、".join(r["id"] for r in _RULES) or "无"))
+        _beat()
+        return len(_RULES)
+
     _GEN["v"] += 1
     gen = _GEN["v"]
     for k, s in list(_SUBS.items()):
@@ -1147,14 +1165,13 @@ def reload_rules():
         except Exception:
             pass
         _SUBS[k] = None
-    _RULES = load_rules()
     if _MODE["using"] == "poll":
         # 已经在轮询模式：只换一代轮询线程（它读全局 _RULES，规则自动是新的）
         threading.Thread(target=_poll_worker, args=(gen,), daemon=True,
                          name="poll").start()
     else:
-        for kind in ("process-start", "process-stop"):
-            if _names_of(kind):
+        for kind in kinds:
+            if new_names[kind]:
                 threading.Thread(target=_sub_worker, args=(kind, gen), daemon=True,
                                  name="sub-" + kind).start()
     for r in _RULES:
