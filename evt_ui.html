@@ -76,6 +76,13 @@
   /* 表单 */
   label{display:block;font-size:12px;color:var(--tx2);margin:0 0 5px}
   .hint{font-size:11.5px;color:var(--tx3);margin-top:4px;line-height:1.5}
+  .hint b{color:var(--tx2);font-weight:600}
+  .warn{
+    font-size:11.5px;line-height:1.55;margin-top:6px;padding:6px 9px;
+    background:rgba(224,166,60,.1);border:1px solid rgba(224,166,60,.35);
+    border-radius:6px;color:#e8c07a;
+  }
+  .warn code{background:#12161b;border:1px solid var(--line);border-radius:4px;padding:0 4px;color:#f0d39a}
   .fld{margin-bottom:13px}
   input[type=text],input[type=number],select,textarea{
     width:100%;background:#12161b;border:1px solid var(--line);border-radius:7px;
@@ -149,7 +156,12 @@
           <label>① 哪个程序</label>
           <input type="text" id="fName" list="procList" placeholder="OpenMausBot.exe">
           <datalist id="procList"></datalist>
-          <div class="hint">exe 名，不分大小写。多个用竖线隔开：<code>node.exe|python.exe</code>。可以从下拉里选正在跑的。</div>
+          <div class="hint">exe 名，不分大小写。多个用竖线隔开：<code>node.exe|python.exe</code>。
+            下拉里是<b>此刻正在跑</b>的，只当候选，<b>手打也行</b>。</div>
+          <div class="hint">批处理（<code>.bat</code>/<code>.cmd</code>）<b>不是进程</b>，下拉里永远不会出现 —— 它跑起来其实叫 <code>cmd.exe</code>。
+            要绑批处理：① 填 <code>cmd.exe</code>、③ 填批处理文件名。更好的做法是<b>绑它启动的那个程序</b>（批处理只是手，程序才是目的）。</div>
+          <button type="button" class="mini" id="pickBatBtn" style="margin-top:7px">选一个 .bat，自动填 ① 和 ③</button>
+          <input type="file" id="pickBat" accept=".bat,.cmd" style="display:none">
         </div>
 
         <div class="fld">
@@ -164,6 +176,15 @@
           <label>③ 只要命令行含这个词才算（可选）</label>
           <input type="text" id="fCmd" placeholder="freellmapi">
           <div class="hint">同一个 exe 有好多份时必须填。比如 <code>node.exe</code> 同时跑着 Magpie、FreeLLMAPI、几个 bili，不填就会全都误触发。</div>
+          <div class="warn" id="warnShell" style="display:none">
+            ⚠️ <code>cmd.exe</code> / <code>conhost.exe</code> 是所有黑窗口共用的壳，不填这里，<b>每开一个命令行都会响一次</b>。
+            填批处理文件名，例如 <code>启动-网关ocx.cmd</code>。
+          </div>
+          <div class="warn" id="warnShort" style="display:none">
+            ⚠️ 批处理常常<b>一秒内就跑完</b>。真事件模式实测能抓到（连跑 9 次，9 次全中）；
+            但万一订阅配额不够降级成<b>轮询</b>（5 秒扫一次），这种短命进程<b>会被漏掉</b>。
+            所以它若只是替你把某个程序拉起来，请改绑<b>那个程序</b>，比绑 <code>cmd.exe</code> 稳。
+          </div>
         </div>
 
         <div class="fld">
@@ -330,6 +351,29 @@ function syncType(){
 $("fAct").onchange = syncAct;
 $("fType").onchange = syncType;
 
+/* 批处理不是进程：它跑起来叫 cmd.exe。填了壳但没填「命令行含」= 每个黑窗口都响。 */
+const SHELLS = ["cmd.exe","conhost.exe","powershell.exe","pwsh.exe","wscript.exe","cscript.exe"];
+function syncShellWarn(){
+  const n = $("fName").value.trim().toLowerCase().split("|")[0];
+  const c = $("fCmd").value.trim();
+  const isShell = SHELLS.indexOf(n) >= 0;
+  $("warnShell").style.display = (isShell && !c) ? "" : "none";
+  $("warnShort").style.display = (isShell && c) ? "" : "none";
+}
+$("fName").addEventListener("input", syncShellWarn);
+$("fCmd").addEventListener("input", syncShellWarn);
+
+$("pickBatBtn").onclick = () => $("pickBat").click();
+$("pickBat").onchange = () => {
+  const f = $("pickBat").files && $("pickBat").files[0];
+  if(!f) return;
+  $("fName").value = "cmd.exe";
+  $("fCmd").value = f.name;
+  $("pickBat").value = "";
+  syncShellWarn();
+  toast("填成 cmd.exe + 「" + f.name + "」了。批处理如果只是拉起某个程序，改成绑那个程序更稳", "ok");
+};
+
 function resetForm(){
   EDITING = null;
   $("formTitle").textContent = "挂一盏新铃";
@@ -339,7 +383,7 @@ function resetForm(){
   $("fDeb").value = 30; $("fSweep").checked = false; $("fWhy").value = "";
   $("saveBtn").textContent = "挂上去";
   $("cancelBtn").style.display = "none";
-  syncAct(); syncType();
+  syncAct(); syncType(); syncShellWarn();
 }
 
 function editRule(id){
@@ -359,7 +403,7 @@ function editRule(id){
   $("fWhy").value = r.why || "";
   $("saveBtn").textContent = "保存修改";
   $("cancelBtn").style.display = "";
-  syncAct(); syncType();
+  syncAct(); syncType(); syncShellWarn();
   window.scrollTo({top:0, behavior:"smooth"});
 }
 $("cancelBtn").onclick = resetForm;
@@ -367,8 +411,10 @@ $("cancelBtn").onclick = resetForm;
 $("saveBtn").onclick = async () => {
   const name = $("fName").value.trim();
   if(!name){ toast("先填程序名", "err"); return; }
-  const when = {type: $("fType").value, name: name};
   const c = $("fCmd").value.trim();
+  if(SHELLS.indexOf(name.toLowerCase().split("|")[0]) >= 0 && !c &&
+     !confirm("cmd.exe 没填「命令行含」，每开一个黑窗口都会响一次。\n仍要这样挂吗？")) return;
+  const when = {type: $("fType").value, name: name};
   if(c) when.cmdlineHas = c;
   if($("fType").value === "process-start" && $("fSweep").checked) when.fireOnStart = true;
 

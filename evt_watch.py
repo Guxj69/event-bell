@@ -1028,7 +1028,38 @@ def cmd_bind(a):
     print("%s规则 %s：%s 一%s → %s%s"
           % (verb, rid, name, "退出" if a.stop_event else "启动",
              _acts_brief([act]), "（已通知在跑的监听重载）" if live else "（监听没在跑，下次起时生效）"))
+    first = name.split("|")[0].strip().lower()
+    if first in _SHELLS and not when.get("cmdlineHas"):
+        print("⚠ %s 是所有黑窗口共用的壳，没写 --cmdline：每开一个命令行都会触发一次。"
+              % first)
+        print("  要盯某个批处理，请改用 --bind-bat 路径\\xxx.cmd（会自动填上文件名）。")
     return 0
+
+
+# 批处理不是进程：双击 .bat 实际起的是 cmd.exe，批处理名只出现在它的命令行里。
+# 所以"盯一个批处理"必须翻译成 cmd.exe + cmdlineHas=文件名。
+_SHELLS = {"cmd.exe", "conhost.exe", "powershell.exe", "pwsh.exe",
+           "wscript.exe", "cscript.exe"}
+
+
+def cmd_bind_bat(a):
+    """--bind-bat 路径\\xxx.cmd：自动换成「cmd.exe 且命令行含 xxx.cmd」。
+
+    为什么要有这个命令：批处理在下拉菜单里永远找不到（它压根不是进程），
+    手填 cmd.exe 又会把所有黑窗口都算进来。这里替你补齐那一半。
+    """
+    p = (a.bind_bat or "").strip().strip('"')
+    base = os.path.basename(p)
+    if not base:
+        print("要给批处理路径，例如 --bind-bat E:\\start.cmd")
+        return 2
+    a.bind = "cmd.exe"
+    if not a.cmdline:
+        a.cmdline = base
+    print("批处理不是进程，已翻译成：cmd.exe 且命令行含 %r" % a.cmdline)
+    print("提醒：批处理常常一秒内跑完，可能来不及看见；它若只是把某个程序拉起来，"
+          "直接 --bind 那个程序更稳。")
+    return cmd_bind(a)
 
 
 def cmd_rm(rid):
@@ -1108,6 +1139,8 @@ def main():
                     help="配合 --bind：改成「退出时」而不是「启动时」")
     ap.add_argument("--cmdline", default=None, metavar="SUB",
                     help="配合 --bind：命令行必须含这个子串才算（多实例进程必填）")
+    ap.add_argument("--bind-bat", dest="bind_bat", default=None, metavar="PATH",
+                    help="挂一盏铃盯一个批处理（自动翻译成 cmd.exe + 文件名）")
     ap.add_argument("--act", default="poke-guard", choices=["poke-guard", "run", "log"],
                     help="配合 --bind：然后做什么（默认叫醒守护）")
     ap.add_argument("--cmd", default=None, help="配合 --act run：要跑的命令")
@@ -1136,6 +1169,8 @@ def main():
         return cmd_list(a.json)
     if a.bind:
         return cmd_bind(a)
+    if a.bind_bat:
+        return cmd_bind_bat(a)
     if a.rm_id:
         return cmd_rm(a.rm_id)
     if a.try_id:
