@@ -11,6 +11,25 @@
 它就真的在 0.8 秒内去做，之后一直安静地挂着，CPU ≈ 0
 ```
 
+**最短的用法，就是把两个程序绑在一起**——它本质上是"程序 A 一跑，程序 B 也跟着跑"：
+
+```
+界面里两步：
+① 哪个程序      [Magpie.exe        ] [选程序…]     ← 从清单里挑，不用背名字
+② 然后做什么    [启动另一个程序    ]
+   启动哪个程序 [E:\…\Magpie.exe   ] [选程序…]     ← 也可以从清单里挑
+```
+
+命令行一行等价：
+
+```bash
+python evt_watch.py --bind OpenMausBot.exe --act launch --exe "E:\Magpie\Magpie.exe"
+```
+
+不用写命令行、不用记参数、不用管工作目录——**只要挑出那个可执行文件**。
+（"选程序"背后是一本本机程序索引：正在跑的 + 开始菜单里的 + 注册表登记的 + 常见安装目录浅扫，
+见下面的 `/api/apps`；找不到就"浏览磁盘…"自己翻。）
+
 ---
 
 ## 为什么不用轮询
@@ -90,6 +109,7 @@ python evt_watch.py --list
 |---|---|
 | `--list [--json]` | 列出规则。`--json` 输出机器可读格式 |
 | `--bind EXE` | 加一条规则 |
+| `--bind-bat PATH` | 盯一个批处理（自动换成 `cmd.exe` + 文件名） |
 | `--rm RULE_ID` | 删一条规则 |
 | `--try RULE_ID` | 试跑：立刻执行它的动作，不用真去重启那个程序 |
 | `--check` | 只检查规则表写对了没有 |
@@ -104,13 +124,22 @@ python evt_watch.py --list
 --bind EXE            程序名（多个用 | 分隔）
   --stop-event        改成"退出时"而不是"启动时"
   --cmdline SUB       命令行必须含这个子串才算（多实例进程必填）
-  --act TYPE          poke-guard（默认）/ run / log
+  --act TYPE          poke-guard（默认）/ launch / run / log
+  --exe PATH          --act launch 时要启动的程序（完整路径）
+  --args "…"          --act launch 时的启动参数（可选）
   --cmd CMD           --act run 时要跑的命令
   --text TXT          --act log 时日志里写什么
   --debounce SEC      多少秒内不重复，默认 30
   --no-sweep          监听起来时若已在跑，不补触发
   --why NOTE          备注
   --id ID             指定规则 id（不填自动生成）
+```
+
+"两个程序绑一起"最常用的写法：
+
+```bash
+# OMB 一起来，就把 Magpie 打开（只管哪个 exe，不用写命令行）
+python evt_watch.py --bind OpenMausBot.exe --act launch --exe "C:\Users\guxj\AppData\Local\Programs\magpie\magpie.exe"
 ```
 
 改完立即生效：`--bind` / `--rm` 会自动通知**正在跑的那个常驻进程**重载，不用重启。
@@ -124,10 +153,17 @@ GET  /              可视化界面
 GET  /health        报活（mode / 规则数 / 最近触发 / 运行时长）
 GET  /api/rules     整张规则表（原始 JSON）
 GET  /api/procs     正在跑的进程名（去重）
+GET  /api/apps?q=   可启动的程序清单（名字 + 完整路径），给"选程序"用
+GET  /api/fs?p=     列某个目录（只读），给"浏览磁盘"用
 POST /api/save      整表保存 {"rules":[...]} → 写盘并立刻生效
 POST /api/try       试跑 {"id":"规则id"}
 GET  /reload        重读磁盘上的规则表
 ```
+
+`/api/apps` 是个**索引**，三处来源合起来：正在跑的进程、开始菜单快捷方式、注册表 `App Paths`，
+再加常见安装目录浅扫（`Program Files*`、`%LOCALAPPDATA%\Programs`、非系统盘根目录两层）。
+同一个 exe 被多处发现时，用**最像人话的那个名字**（开始菜单里的 `Magpie` 优先于进程名
+`magpie-bun.exe`）。索引缓存 10 分钟，监听起来时后台先热一遍。
 
 一个 curl 就能给 agent 用：
 
@@ -200,8 +236,8 @@ python evt_watch.py --bind-bat "E:\tools\启动网关.cmd" --act poke-guard
 python evt_watch.py --bind cmd.exe --cmdline 启动网关.cmd --act poke-guard
 ```
 
-界面上也一样：① 填 `cmd.exe`、③ 填批处理文件名；或者点「选一个 .bat，自动填 ① 和 ③」。
-**① 是可以手打的输入框，下拉只是"此刻正在跑"的候选**，不是白名单。
+界面上也一样：点「选程序…」，翻到 `.bat` 选中 —— 它会自动填成 `cmd.exe` + 文件名。
+**① 是可以手打的输入框，清单只是候选**，不是白名单。
 
 ### 但更好的做法是：别盯批处理，盯它启动的那个程序
 
@@ -266,6 +302,8 @@ ev = sub.NextEvent(60000)      # 阻塞等；没事件就一直挂着，CPU 为 
 本工具自己只用 2 份（启动 1 + 退出 1）。
 
 **3. 报"配额违规"先怀疑自己。** 如果你反复重启监听，而旧订阅没被取消，会在 WMI 服务里堆积，把 5 个挤满——症状是"明明没人用，却一个订阅都建不起来"。本工具已经处理了这点（按事件类型各一份 + 重载前先 `Cancel`）。道理对所有"订阅型"服务都成立：**先检查自己有没有泄漏，再怪系统。**
+
+**3.1 降级是临时的，会自己爬回来。** 一旦降级成 `poll`，后台每 5 分钟（头一次 60 秒）试建一个空订阅探路；额度回来了就自动切回 `wmi`，日志写一行"WMI 订阅额度回来了"。**能自己爬回来的降级才叫降级，爬不回来的是残废。**
 
 **4. `node.exe` 这类多实例进程，不写 `cmdlineHas` 一定误触发。** 只看名字分不出是哪一个。
 

@@ -21,9 +21,11 @@
   ★ python evt_watch.py --open              在浏览器里打开界面（改规则最直观）
   ★ python evt_watch.py --list [--json]     看现有规则（--json 便于程序解析）
   ★ python evt_watch.py --bind X.exe        挂一盏铃：X.exe 一启动 → 叫醒守护
-      --bind X.exe --act run --cmd "命令"    → 改成一启动就跑这条命令
+      --bind X.exe --act launch --exe 路径   → 改成一启动就把那个程序拉起来（最常用）
+      --bind X.exe --act run --cmd "命令"    → 改成跑一条完整命令（高级）
       --bind X.exe --stop-event --act log    → 改成退出时记一笔
       --bind node.exe --cmdline freellmapi   → 只认命令行含该词的（多实例进程必填）
+      --bind-bat "路径\\xxx.cmd"             → 盯批处理（自动换成 cmd.exe + 文件名）
   ★ python evt_watch.py --rm RULE_ID        删一盏铃
     python evt_watch.py --try RULE_ID       试跑（执行动作，不用真等事件）
     python evt_watch.py --status            状态：规则几条、模式、最近触发
@@ -36,7 +38,9 @@ HTTP（只听 127.0.0.1）：
     GET  /              可视化界面（evt_ui.html）
     GET  /health        报活
     GET  /api/rules     整张规则表
-    GET  /api/procs     在跑的进程名（给"选程序"用）
+    GET  /api/procs     在跑的进程名（旧接口，仍保留）
+    GET  /api/apps      可启动的程序索引（名字+完整路径），给"选程序"用
+    GET  /api/fs        列目录（只读），给"浏览磁盘"用
     POST /api/save      整表保存 → 立刻生效
     POST /api/try       试跑
     GET  /reload        重读磁盘上的规则表
@@ -187,6 +191,35 @@ def run_action(a, rule_id, ev):
             log("[%s] 已执行：%s" % (rule_id, " ".join(cmd)))
         except Exception:
             log("[%s] 执行失败：%s" % (rule_id, traceback.format_exc(limit=1).replace("\n", " ")))
+    elif typ == "launch":
+        # 只管"哪个程序"，不管命令行 —— 老板的说法：把可执行文件找出来，程序自己启动它。
+        exe = str(a.get("exe") or "").strip().strip('"')
+        if not exe:
+            log("[%s] launch 动作没写 exe，跳过" % rule_id)
+            return
+        exe = exe.replace("{here}", KIT)
+        argv = [exe]
+        raw_args = a.get("args")
+        if isinstance(raw_args, (list, tuple)):
+            argv += [str(x) for x in raw_args]
+        elif isinstance(raw_args, str) and raw_args.strip():
+            try:
+                import shlex
+                argv += shlex.split(raw_args.strip())
+            except Exception:
+                argv.append(raw_args.strip())
+        # 工作目录默认取 exe 所在目录：很多程序要靠自己目录里的 dll / 配置
+        cwd = str(a.get("cwd") or "").replace("{here}", KIT) or (os.path.dirname(exe) or KIT)
+        try:
+            kw = dict(cwd=cwd, close_fds=True, stdin=subprocess.DEVNULL,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                subprocess.Popen(argv, creationflags=DETACHED | BREAKAWAY, **kw)
+            except OSError:
+                subprocess.Popen(argv, creationflags=DETACHED, **kw)
+            log("[%s] 已启动程序：%s" % (rule_id, " ".join(argv)))
+        except Exception:
+            log("[%s] 启动失败：%s" % (rule_id, traceback.format_exc(limit=1).replace("\n", " ")))
     elif typ == "poke-guard":
         ok = poke_guard(str(a.get("who") or rule_id))
         log("[%s] 叫醒守护：%s" % (rule_id, "已收到" if ok else "没回应（守护没在跑）"))
@@ -283,11 +316,61 @@ def _dispatch(kind, name, pid):
             _fire(r, name, pid, kind + "/poll")
 
 
+def _try_wmi_again():
+    """轮询模式下，隔一会儿试着把 WMI 订阅抢回来。抢到就切回事件模式。
+
+    为什么必须有这个：配额违规多是**历史泄漏**（反复重启 / 进程被杀，WMI 还没来得及
+    回收旧订阅），不是永久的。旧版一旦降级就永久轮询，等于"一次倒霉，永久变慢"，
+    而且短命进程会漏（实测：轮询 5 秒，`where.exe` 这种几十毫秒的必然抓不到）。
+    所以这里做一次试探：建一个空规则订阅，成了就说明额度回来了。
+
+    试探失败不算错，本来就可能是满的 —— 不打日志刷屏，继续轮询。
+    """
+    if _MODE["using"] != "poll":
+        return False
+    import pythoncom
+    import win32com.client
+    ok = False
+    pythoncom.CoInitialize()
+    try:
+        loc = win32com.client.Dispatch("WbemScripting.SWbemLocator")
+        svc = loc.ConnectServer(".", "root\\cimv2")
+        probe = svc.ExecNotificationQuery(
+            "SELECT * FROM __InstanceCreationEvent WITHIN 1 "
+            "WHERE TargetInstance ISA 'Win32_Process' "
+            "AND TargetInstance.Name='zz-no-such-probe.exe'")
+        ok = True
+        try:
+            probe.Cancel()
+        except Exception:
+            pass
+    except Exception:
+        ok = False
+    finally:
+        try:
+            pythoncom.CoUninitialize()
+        except Exception:
+            pass
+    if not ok:
+        return False
+    _MODE["using"] = "wmi"
+    _GEN["v"] += 1
+    gen = _GEN["v"]
+    for kind in ("process-start", "process-stop"):
+        if _names_of(kind):
+            threading.Thread(target=_sub_worker, args=(kind, gen), daemon=True,
+                             name="sub-" + kind).start()
+    log("WMI 订阅额度回来了，从轮询切回事件模式（这期间漏掉的短命进程不再漏）")
+    return True
+
+
 def _poll_worker(gen):
     """轮询模式：每隔 poll_sec（默认 5 秒）枚举一次进程表，比对出"新来的"和"走了的"。
 
     pid+name 一次约 10 毫秒（349 个进程），5 秒一次 ≈ 0.2% 单核，基本看不出来。
     拿命令行是贵操作（160 毫秒全表），所以只在"名字命中了要看命令行"时才单独取。
+
+    每 5 分钟试一次能不能抢回 WMI（`_try_wmi_again`）；抢到就自己收工，把班交回去。
     """
     import psutil
     prev = {}
@@ -296,8 +379,18 @@ def _poll_worker(gen):
             prev[p.info["pid"]] = str(p.info.get("name") or "")
     except Exception:
         pass
+    next_probe = time.time() + 60          # 头一次早点试（泄漏通常一两分钟就回收）
     while not os.path.exists(STOP) and _GEN["v"] == gen:
         time.sleep(_MODE["poll_sec"])
+        if _GEN["v"] != gen:
+            return                              # 有人已经换代了，这轮别抢
+        if time.time() >= next_probe:
+            next_probe = time.time() + 300
+            try:
+                if _try_wmi_again():
+                    return                      # 切回事件模式了，轮询线程收工
+            except Exception:
+                pass
         try:
             cur = {}
             for p in psutil.process_iter(["pid", "name"]):
@@ -465,8 +558,13 @@ def validate_rules(rules):
             if not isinstance(a, dict):
                 return "第 %d 条的动作不是对象" % n
             t = a.get("type")
-            if t not in ("run", "poke-guard", "log"):
-                return "第 %d 条动作类型不认识：%r（只支持 run / poke-guard / log）" % (n, t)
+            if t not in ("run", "launch", "poke-guard", "log"):
+                return ("第 %d 条动作类型不认识：%r（只支持 launch / run / poke-guard / log）"
+                        % (n, t))
+            if t == "launch":
+                exe = a.get("exe")
+                if not isinstance(exe, str) or not exe.strip():
+                    return "第 %d 条 launch 动作缺 exe（要启动哪个程序）" % n
             if t == "run":
                 cmd = a.get("cmd")
                 if isinstance(cmd, str):
@@ -514,6 +612,283 @@ def list_procs():
         return []
 
 
+# ------------------------------------------------------------------ 程序目录
+# 老板的话（2026-12-04）："下拉菜单相当于一个资源管理器，实际上这个事件触发器就是把两个
+# 程序找出来绑定：前面一个程序运行时，另一个程序一起运行。"
+#
+# 所以这里不是一个"进程名列表"，而是一本**本机能启动的程序**. 三处来源合起来用：
+#   1) 正在跑的进程 → 拿到 exe 的绝对路径（最准，肯定能启动）
+#   2) 注册表 App Paths / 开始菜单快捷方式 → 人眼里的"程序"（Magpie、OBS 这些）
+#   3) 常见安装目录浅扫 → 兜住没进开始菜单的绿色软件（本机很多装在 E:\ 下）
+# 索引缓存 10 分钟；监听起来时后台先热一遍，头一次点"选程序"不用等。
+_APPS = {"ts": 0.0, "list": [], "lock": threading.Lock(), "building": False}
+_APPS_TTL = 600
+_LAUNCH_EXT = (".exe", ".bat", ".cmd")
+_APPS_MAX = 4000
+
+
+def _walk_shallow(root, depth, ext=_LAUNCH_EXT):
+    """浅扫目录，收集可启动文件。深度用完就停，不钻系统目录。"""
+    try:
+        with os.scandir(root) as it:
+            ents = list(it)
+    except OSError:
+        return
+    for e in ents:
+        try:
+            if e.is_dir(follow_symlinks=False):
+                if depth > 1:
+                    for x in _walk_shallow(e.path, depth - 1, ext):
+                        yield x
+            elif e.name.lower().endswith(ext):
+                yield e
+        except OSError:
+            continue
+
+
+def _app_paths_registry():
+    """注册表 App Paths：一个 exe 名 → 一条完整路径。记事本、画图这类都在这。"""
+    out = []
+    try:
+        import winreg
+    except Exception:
+        return out
+    subs = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"),
+    ]
+    for hive, sub in subs:
+        try:
+            k = winreg.OpenKey(hive, sub)
+        except Exception:
+            continue
+        try:
+            n = winreg.QueryInfoKey(k)[0]
+            for i in range(min(n, 500)):
+                try:
+                    name = winreg.EnumKey(k, i)
+                    kk = winreg.OpenKey(k, name)
+                    try:
+                        val = winreg.QueryValueEx(kk, "")[0]
+                    finally:
+                        winreg.CloseKey(kk)
+                    if isinstance(val, str) and val.lower().endswith(".exe"):
+                        out.append((name, val.strip('"'), ""))
+                except Exception:
+                    continue
+        finally:
+            winreg.CloseKey(k)
+    return out
+
+
+def _start_menu_shortcuts():
+    """开始菜单的 .lnk → 目标 exe。这就是"人眼里那个程序"的名字。"""
+    out = []
+    roots = []
+    for base in (os.environ.get("ProgramData"), os.environ.get("APPDATA")):
+        if not base:
+            continue
+        p = os.path.join(base, "Microsoft", "Windows", "Start Menu", "Programs")
+        if os.path.isdir(p):
+            roots.append(p)
+    if not roots:
+        return out
+    try:
+        import pythoncom
+        import win32com.client
+        pythoncom.CoInitialize()
+        sh = win32com.client.Dispatch("WScript.Shell")
+    except Exception:
+        return out
+    lnks = []
+    for r in roots:
+        try:
+            for dirpath, dirnames, filenames in os.walk(r):
+                for fn in filenames:
+                    if fn.lower().endswith(".lnk"):
+                        lnks.append(os.path.join(dirpath, fn))
+                if len(lnks) > 800:
+                    break
+        except OSError:
+            continue
+    for lnk in lnks[:_APPS_MAX]:
+        try:
+            sc = sh.CreateShortcut(lnk)
+            t = str(sc.TargetPath or "").strip()
+            if t.lower().endswith(".exe") and os.path.exists(t):
+                out.append((os.path.splitext(os.path.basename(lnk))[0], t,
+                            str(sc.Arguments or "").strip()))
+        except Exception:
+            continue
+    return out
+
+
+def _scan_roots():
+    """要在哪里找程序：装软件的三个标准位置 + 非系统盘根目录（本机软件多在 E:\\）。"""
+    roots, seen = [], set()
+
+    def add(p, depth):
+        if p and os.path.isdir(p):
+            k = os.path.normcase(os.path.normpath(p))
+            if k not in seen:
+                seen.add(k)
+                roots.append((p, depth))
+
+    for k in ("ProgramFiles", "ProgramFiles(x86)"):
+        add(os.environ.get(k), 3)
+    la = os.environ.get("LOCALAPPDATA")
+    if la:
+        add(os.path.join(la, "Programs"), 3)
+    try:
+        import psutil
+        for d in psutil.disk_partitions(all=False):
+            mp = d.mountpoint
+            # C:\ 根不扫：System32 里上千个系统 exe，全是噪音
+            if mp and not mp.upper().startswith("C:"):
+                add(mp, 2)
+    except Exception:
+        pass
+    return roots
+
+
+def build_apps():
+    """重建程序索引。返回条数。失败也不抛 —— 大不了列表空着，手打路径照样能用。"""
+    with _APPS["lock"]:
+        if _APPS["building"]:
+            return 0
+        _APPS["building"] = True
+    try:
+        found = {}
+        # 同一个 exe 可能被多处发现。哪一处的"名字"最像人话？开始菜单的快捷方式名
+        # （"Magpie"）比进程名（"magpie-bun.exe"）好认，所以允许后面的来源**升格**前面的。
+        prio = {"startmenu": 0, "running": 1, "registry": 2, "disk": 3}
+
+        def add(name, path, args="", src=""):
+            try:
+                p = os.path.normpath(str(path).strip().strip('"'))
+            except Exception:
+                return
+            if not p or not p.lower().endswith(_LAUNCH_EXT):
+                return
+            k = p.lower()
+            old = found.get(k)
+            if old:
+                if prio.get(src, 9) < prio.get(old["from"], 9):
+                    old["from"] = src
+                    if name:
+                        old["name"] = str(name)[:80]
+                    if args:
+                        old["args"] = str(args)[:200]
+                return
+            if not name:
+                name = os.path.basename(p)
+            low = os.path.basename(p).lower()
+            if low.startswith("unins") or low.startswith("uninstall"):
+                return
+            found[k] = {"name": str(name)[:80], "path": p,
+                        "args": str(args or "")[:200], "from": src}
+
+        # 1) 正在跑的：路径一定是对的
+        try:
+            import psutil
+            for p in psutil.process_iter(["name", "exe"]):
+                try:
+                    exe = p.info.get("exe")
+                except Exception:
+                    exe = None
+                if exe:
+                    add(p.info.get("name") or "", exe, "", "running")
+        except Exception:
+            pass
+        # 2) 注册表 + 开始菜单：人眼里的"程序"
+        for name, path, args in _app_paths_registry():
+            add(name, path, args, "registry")
+        for name, path, args in _start_menu_shortcuts():
+            add(name, path, args, "startmenu")
+        # 3) 浅扫安装目录：兜住绿色软件
+        for root, depth in _scan_roots():
+            for e in _walk_shallow(root, depth):
+                add(os.path.splitext(e.name)[0], e.path, "", "disk")
+                if len(found) >= _APPS_MAX:
+                    break
+            if len(found) >= _APPS_MAX:
+                break
+
+        # 排序按"人认得的程度"来：开始菜单里的 → 正在跑的 → 注册表登记的 → 盘里翻到的。
+        # 纯按名字排，头一屏全是 360 全家桶和后台服务，找 Magpie 得往下翻。
+        rank = {"startmenu": 0, "running": 1, "registry": 2, "disk": 3}
+        lst = sorted(found.values(),
+                     key=lambda x: (rank.get(x["from"], 9), x["name"].lower(), x["path"].lower()))
+        with _APPS["lock"]:
+            _APPS["list"] = lst
+            _APPS["ts"] = time.time()
+        log("程序目录已整理：%d 个可启动程序" % len(lst))
+        return len(lst)
+    finally:
+        with _APPS["lock"]:
+            _APPS["building"] = False
+
+
+def apps_list(q="", refresh=False):
+    """搜程序。q 会同时匹配名字和路径，所以"mag"能搜到 E:\\Magpie\\Magpie.exe。"""
+    old = time.time() - (_APPS["ts"] or 0)
+    if refresh or not _APPS["list"] or old > _APPS_TTL:
+        build_apps()
+    lst = list(_APPS["list"])
+    q = (q or "").strip().lower()
+    if q:
+        lst = [a for a in lst
+               if q in a["name"].lower() or q in a["path"].lower()]
+    return lst, int(time.time() - (_APPS["ts"] or time.time()))
+
+
+def fs_list(path=""):
+    """列目录：给"浏览磁盘"用。只读，绝不动文件。"""
+    path = (path or "").strip().strip('"')
+    if not path:
+        drives = []
+        try:
+            import psutil
+            for d in psutil.disk_partitions(all=False):
+                if d.mountpoint:
+                    drives.append({"name": d.mountpoint, "path": d.mountpoint,
+                                   "kind": "dir"})
+        except Exception:
+            for c in "CDEFGH":
+                p = c + ":\\"
+                if os.path.isdir(p):
+                    drives.append({"name": p, "path": p, "kind": "dir"})
+        return {"path": "", "parent": None, "items": drives[:26]}
+    if not os.path.isabs(path):
+        raise ValueError("要给绝对路径")
+    if not os.path.isdir(path):
+        raise ValueError("没有这个目录：%s" % path)
+    dirs, files = [], []
+    try:
+        with os.scandir(path) as it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        dirs.append({"name": e.name, "path": e.path, "kind": "dir"})
+                    elif e.name.lower().endswith(_LAUNCH_EXT):
+                        files.append({"name": e.name, "path": e.path, "kind": "file"})
+                except OSError:
+                    continue
+                if len(dirs) + len(files) > 800:
+                    break
+    except OSError as e:
+        raise ValueError("读不了：%s" % e)
+    dirs.sort(key=lambda x: x["name"].lower())
+    files.sort(key=lambda x: x["name"].lower())
+    norm = os.path.normpath(path)
+    up = os.path.dirname(norm)
+    # 盘根（E:\）的上一级是不存在的，dirname 会原样返回它自己 —— 别当成有效上级
+    if not up or up.rstrip("\\/").lower() == norm.rstrip("\\/").lower():
+        up = ""
+    return {"path": path, "parent": up, "items": (dirs + files)[:600]}
+
+
 # ------------------------------------------------------------------ 健康口
 def _payload():
     hb = None
@@ -546,7 +921,9 @@ def start_api():
       GET  /                 可视化界面（evt_ui.html）
       GET  /health           报活（mode / 规则数 / 最近触发）
       GET  /api/rules        当前整张规则表（原始形状，含 _说明 等顶层字段）
-      GET  /api/procs        正在跑的进程名（去重，给"选程序"用）
+      GET  /api/procs        正在跑的进程名（去重，旧接口）
+      GET  /api/apps         可启动的程序索引（名字+完整路径），给"选程序"用
+      GET  /api/fs           列某个目录（只读），给"浏览磁盘"用
       POST /api/save         整表保存 {rules:[...]} → 写盘 + 立刻重载
       POST /api/try          试跑 {id} → 执行它的动作
       GET  /reload           重读规则表（不写盘）
@@ -602,7 +979,15 @@ def start_api():
                          "http://localhost:%d" % API_PORT)
 
         def do_GET(self):
-            path = (self.path or "/").split("?")[0].rstrip("/") or "/"
+            raw = self.path or "/"
+            path = raw.split("?")[0].rstrip("/") or "/"
+            qs = {}
+            if "?" in raw:
+                try:
+                    from urllib.parse import parse_qs
+                    qs = {k: v[0] for k, v in parse_qs(raw.split("?", 1)[1]).items()}
+                except Exception:
+                    qs = {}
             if path in ("/health", "/status", "/ping"):
                 self._send(_payload())
             elif path == "/":
@@ -612,6 +997,24 @@ def start_api():
                             "file": EVT})
             elif path == "/api/procs":
                 self._send({"ok": True, "names": list_procs()})
+            elif path == "/api/apps":
+                # 可启动的程序清单（索引）：搜名字/路径，点一下就能绑
+                try:
+                    lst, age = apps_list(qs.get("q") or "",
+                                         refresh=(qs.get("refresh") == "1"))
+                except Exception as e:
+                    self._send({"ok": False, "err": "整理程序目录失败：%r" % (e,)}, 500)
+                    return
+                self._send({"ok": True, "count": len(lst), "age_sec": age,
+                            "apps": lst[:300]})
+            elif path == "/api/fs":
+                # 浏览磁盘（只读）：给"找不到就自己去翻"的场景
+                try:
+                    d = fs_list(qs.get("p") or "")
+                except Exception as e:
+                    self._send({"ok": False, "err": str(e)[:200]}, 400)
+                    return
+                self._send({"ok": True, **d})
             elif path == "/reload":
                 n = reload_rules()
                 self._send({"ok": True, "reloaded": n})
@@ -666,6 +1069,8 @@ def start_api():
         log("健康端口 %d 没开成（%s）" % (API_PORT, e))
         return None
     threading.Thread(target=srv.serve_forever, name="evt-api", daemon=True).start()
+    # 先把程序索引热一遍（几秒），免得第一次点"选程序"干等
+    threading.Thread(target=build_apps, name="apps-warm", daemon=True).start()
     return srv
 
 
@@ -971,6 +1376,8 @@ def _acts_brief(acts):
             out.append("run " + (c if isinstance(c, str) else " ".join(c or [])))
         elif t == "poke-guard":
             out.append("叫醒守护")
+        elif t == "launch":
+            out.append("启动 " + os.path.basename(str(a.get("exe") or "?")))
         elif t == "log":
             out.append("记日志「%s」" % (a.get("text") or ""))
         else:
@@ -992,7 +1399,14 @@ def cmd_bind(a):
         when["fireOnStart"] = True
 
     act = {"type": a.act or "poke-guard"}
-    if act["type"] == "run":
+    if act["type"] == "launch":
+        if not a.exe:
+            print("--act launch 要配 --exe \"程序完整路径\"")
+            return 2
+        act["exe"] = a.exe.strip().strip('"')
+        if a.args:
+            act["args"] = a.args
+    elif act["type"] == "run":
         if not a.cmd:
             print("--act run 要配 --cmd \"命令\"")
             return 2
@@ -1141,8 +1555,12 @@ def main():
                     help="配合 --bind：命令行必须含这个子串才算（多实例进程必填）")
     ap.add_argument("--bind-bat", dest="bind_bat", default=None, metavar="PATH",
                     help="挂一盏铃盯一个批处理（自动翻译成 cmd.exe + 文件名）")
-    ap.add_argument("--act", default="poke-guard", choices=["poke-guard", "run", "log"],
+    ap.add_argument("--act", default="poke-guard",
+                    choices=["poke-guard", "launch", "run", "log"],
                     help="配合 --bind：然后做什么（默认叫醒守护）")
+    ap.add_argument("--exe", default=None,
+                    help="配合 --act launch：要启动的程序完整路径")
+    ap.add_argument("--args", default=None, help="配合 --act launch：启动参数（可选）")
     ap.add_argument("--cmd", default=None, help="配合 --act run：要跑的命令")
     ap.add_argument("--text", default=None, help="配合 --act log：日志里写什么")
     ap.add_argument("--debounce", default=30, help="配合 --bind：多少秒内不重复（默认 30）")

@@ -95,6 +95,37 @@
   .chk{display:flex;align-items:flex-start;gap:8px;font-size:12.5px;color:var(--tx2)}
   .chk input{margin-top:3px;flex:none;accent-color:var(--acc)}
 
+  /* 选程序弹窗：半个资源管理器 —— 上面能搜，下面能翻盘 */
+  .mask{position:fixed;inset:0;background:rgba(6,9,13,.74);display:none;
+        align-items:center;justify-content:center;z-index:50;padding:20px}
+  .mask.on{display:flex}
+  .dlg{width:660px;max-width:100%;max-height:84vh;background:var(--bg2);
+       border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column;overflow:hidden;
+       box-shadow:0 18px 50px rgba(0,0,0,.5)}
+  .dlg .hd2{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--line)}
+  .dlg .hd2 b{font-size:13px}
+  .dlg .hd2 .x{margin-left:auto;background:transparent;border:0;color:var(--tx3);
+               font-size:20px;line-height:1;cursor:pointer;padding:0 4px}
+  .dlg .hd2 .x:hover{color:var(--tx)}
+  .dlg .sr{padding:10px 14px;border-bottom:1px solid var(--line)}
+  .dlg .body{flex:1;overflow:auto;min-height:240px}
+  .dlg .ft{display:flex;gap:9px;align-items:center;padding:10px 14px;border-top:1px solid var(--line)}
+  .dlg .ft .sel{font-size:11.5px;color:var(--tx3);flex:1;overflow:hidden;
+                text-overflow:ellipsis;white-space:nowrap;font-family:Consolas,monospace}
+  .picklist .it{display:flex;gap:10px;align-items:baseline;padding:7px 14px;cursor:pointer;
+                border-bottom:1px solid rgba(51,61,74,.45)}
+  .picklist .it:hover{background:var(--bg3)}
+  .picklist .it.sel{background:rgba(74,158,255,.14)}
+  .picklist .it .n{font-size:13px;color:var(--tx);white-space:nowrap}
+  .picklist .it .p{font-size:11.5px;color:var(--tx3);margin-left:auto;max-width:62%;
+                   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl}
+  .picklist .it .k{font-size:10px;color:var(--tx3);border:1px solid var(--line);
+                   border-radius:4px;padding:0 4px;flex:none}
+  .crumb{display:flex;gap:8px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);
+         font-size:12px;color:var(--tx2)}
+  .crumb .path{font-family:Consolas,monospace;font-size:11.5px;color:var(--tx3);
+               overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
   .btn{
     width:100%;padding:9px;border-radius:8px;border:1px solid var(--acc);
     background:rgba(74,158,255,.14);color:#8cc6ff;cursor:pointer;font-weight:600;
@@ -158,10 +189,10 @@
           <datalist id="procList"></datalist>
           <div class="hint">exe 名，不分大小写。多个用竖线隔开：<code>node.exe|python.exe</code>。
             下拉里是<b>此刻正在跑</b>的，只当候选，<b>手打也行</b>。</div>
-          <div class="hint">批处理（<code>.bat</code>/<code>.cmd</code>）<b>不是进程</b>，下拉里永远不会出现 —— 它跑起来其实叫 <code>cmd.exe</code>。
-            要绑批处理：① 填 <code>cmd.exe</code>、③ 填批处理文件名。更好的做法是<b>绑它启动的那个程序</b>（批处理只是手，程序才是目的）。</div>
-          <button type="button" class="mini" id="pickBatBtn" style="margin-top:7px">选一个 .bat，自动填 ① 和 ③</button>
-          <input type="file" id="pickBat" accept=".bat,.cmd" style="display:none">
+          <div class="hint">批处理不算进程（它跑起来叫 <code>cmd.exe</code>），选中 <code>.bat</code> 会自动填好。
+            更好的做法是<b>绑它启动的那个程序</b>。</div>
+          <button type="button" class="mini" id="pickA" style="margin-top:8px">选程序…（正在跑的 / 装过的 / 自己翻盘）</button>
+          <div class="hint">选中 <code>.bat</code> / <code>.cmd</code> 会自动填成 <code>cmd.exe</code> + 文件名。</div>
         </div>
 
         <div class="fld">
@@ -190,10 +221,20 @@
         <div class="fld">
           <label>④ 然后做什么</label>
           <select id="fAct">
+            <option value="launch">启动另一个程序（把两个程序绑一起）</option>
             <option value="poke-guard">叫醒守护，让它立刻巡检一遍</option>
-            <option value="run">起一条命令</option>
+            <option value="run">起一条命令（高级）</option>
             <option value="log">只在日志里记一笔</option>
           </select>
+        </div>
+
+        <div class="fld" id="wrapLaunch" style="display:none">
+          <label>启动哪个程序</label>
+          <input type="text" id="fExe" placeholder="E:\Magpie\Magpie.exe">
+          <button type="button" class="mini" id="pickB" style="margin-top:8px">选程序…</button>
+          <div class="hint">从清单里挑一个 exe，或者自己翻盘找。工作目录自动用它所在的文件夹。</div>
+          <label style="margin-top:10px">启动参数（可不填）</label>
+          <input type="text" id="fArgs" placeholder="--portable --no-splash">
         </div>
 
         <div class="fld" id="wrapCmd" style="display:none">
@@ -235,6 +276,29 @@
 </div>
 
 <div class="toast" id="toast"></div>
+
+<!-- 选程序：上面能搜（索引），下面能翻盘（浏览磁盘） -->
+<div class="mask" id="pickMask">
+  <div class="dlg">
+    <div class="hd2">
+      <b id="pickTitle">选一个程序</b>
+      <button class="x" id="pickClose" title="关掉">×</button>
+    </div>
+    <div class="sr"><input type="text" id="pickQ" placeholder="搜名字或路径里的词：magpie、obs、qq、chrome"></div>
+    <div class="body">
+      <div class="picklist" id="pickList"></div>
+      <div id="pickFs" style="display:none">
+        <div class="crumb"><button class="mini" id="fsUp">↑ 上级</button><span class="path" id="fsPath">这台电脑</span></div>
+        <div class="picklist" id="fsList"></div>
+      </div>
+    </div>
+    <div class="ft">
+      <button class="mini" id="pickBrowse">浏览磁盘…</button>
+      <span class="sel" id="pickSel"></span>
+      <button class="btn" id="pickOk" style="width:auto;margin:0;padding:6px 16px">用它</button>
+    </div>
+  </div>
+</div>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -308,6 +372,8 @@ async function loadRules(){
     const isStop = w.type === "process-stop";
     const actTx = acts.map(a =>
       a.type === "poke-guard" ? "叫醒守护"
+      : a.type === "launch" ? "启动 <code>" + esc(a.exe || "") + "</code>"
+      + (a.args ? "　参数 " + esc(Array.isArray(a.args) ? a.args.join(" ") : a.args) : "")
       : a.type === "run" ? "起命令 <code>" + esc(oneLine(a.cmd)) + "</code>"
       : "记日志「" + esc(a.text || "") + "」"
     ).join("、");
@@ -342,6 +408,7 @@ function esc(s){
 /* ---------- 表单 ---------- */
 function syncAct(){
   const v = $("fAct").value;
+  $("wrapLaunch").style.display = v === "launch" ? "" : "none";
   $("wrapCmd").style.display = v === "run" ? "" : "none";
   $("wrapText").style.display = v === "log" ? "" : "none";
 }
@@ -363,23 +430,128 @@ function syncShellWarn(){
 $("fName").addEventListener("input", syncShellWarn);
 $("fCmd").addEventListener("input", syncShellWarn);
 
-$("pickBatBtn").onclick = () => $("pickBat").click();
-$("pickBat").onchange = () => {
-  const f = $("pickBat").files && $("pickBat").files[0];
-  if(!f) return;
-  $("fName").value = "cmd.exe";
-  $("fCmd").value = f.name;
-  $("pickBat").value = "";
+/* ---------- 选程序（半个资源管理器） ----------
+   老板的说法：把两个程序找出来绑一起。所以两边都得能"挑程序"，不用拼命令。
+   上面一排是索引（正在跑的 / 开始菜单的 / 装过的），下面能翻盘。 */
+const PICK = {mode:"watch", cb:null, sel:null, parent:"", fs:false};
+let pickTimer = null;
+
+function openPicker(mode, cb){
+  PICK.mode = mode; PICK.cb = cb; PICK.sel = null; PICK.fs = false;
+  $("pickTitle").textContent = mode === "watch"
+    ? "选要盯的程序（它一跑，就做事）"
+    : "选要启动的程序（它会被拉起来）";
+  $("pickQ").value = ""; $("pickSel").textContent = "";
+  $("pickFs").style.display = "none"; $("pickList").style.display = "";
+  $("pickMask").classList.add("on");
+  loadApps("");
+  setTimeout(() => $("pickQ").focus(), 30);
+}
+function closePicker(){ $("pickMask").classList.remove("on"); }
+
+async function loadApps(q){
+  PICK.fs = false;
+  $("pickFs").style.display = "none"; $("pickList").style.display = "";
+  $("pickList").innerHTML = '<div class="empty">正在整理程序清单…（头一次要一两秒）</div>';
+  let d;
+  try{ d = await api("/api/apps?q=" + encodeURIComponent(q)); }
+  catch(e){ $("pickList").innerHTML = '<div class="empty">读不到清单：' + esc(e.message) + '</div>'; return; }
+  if(!d.apps.length){
+    $("pickList").innerHTML = '<div class="empty">没搜到。换个词，或点下面「浏览磁盘…」自己翻。</div>';
+    return;
+  }
+  $("pickList").innerHTML = d.apps.map((a, i) =>
+    `<div class="it" data-i="${i}"><span class="n">${esc(a.name)}</span>
+       <span class="k">${esc(fromTx(a.from))}</span>
+       <span class="p" title="${esc(a.path)}">${esc(a.path)}</span></div>`).join("");
+  const items = [...document.querySelectorAll("#pickList .it")];
+  items.forEach(el => {
+    el.onclick = () => {
+      PICK.sel = d.apps[+el.dataset.i];
+      items.forEach(x => x.classList.remove("sel"));
+      el.classList.add("sel");
+      $("pickSel").textContent = PICK.sel.path;
+    };
+    el.ondblclick = () => { el.onclick(); pickOk(); };
+  });
+}
+function fromTx(f){
+  return f === "running" ? "在跑" : f === "startmenu" ? "开始菜单"
+       : f === "registry" ? "已登记" : f === "disk" ? "装在这" : (f || "");
+}
+
+async function loadFs(p){
+  PICK.fs = true;
+  $("pickList").style.display = "none"; $("pickFs").style.display = "";
+  $("fsPath").textContent = p || "这台电脑";
+  $("fsList").innerHTML = '<div class="empty">在读…</div>';
+  let d;
+  try{ d = await api("/api/fs?p=" + encodeURIComponent(p || "")); }
+  catch(e){ $("fsList").innerHTML = '<div class="empty">' + esc(e.message) + '</div>'; return; }
+  PICK.parent = d.parent || "";
+  $("fsUp").onclick = () => { if(PICK.parent) loadFs(PICK.parent); else loadFs(""); };
+  $("fsUp").style.opacity = (p && d.parent) ? "1" : ".45";
+  $("fsPath").textContent = d.path || "这台电脑";
+  if(!d.items.length){ $("fsList").innerHTML = '<div class="empty">这个文件夹里没有可启动的程序</div>'; return; }
+  $("fsList").innerHTML = d.items.map((x, i) =>
+    `<div class="it" data-i="${i}"><span class="n">${x.kind === "dir" ? "📁 " : ""}${esc(x.name)}</span>
+       <span class="p" title="${esc(x.path)}">${x.kind === "dir" ? "" : esc(x.path)}</span></div>`).join("");
+  const items = [...document.querySelectorAll("#fsList .it")];
+  items.forEach(el => {
+    el.onclick = () => {
+      const x = d.items[+el.dataset.i];
+      if(x.kind === "dir"){ loadFs(x.path); return; }         // 文件夹：进去
+      PICK.sel = x;                                            // 程序：选中
+      items.forEach(y => y.classList.remove("sel"));
+      el.classList.add("sel");
+      $("pickSel").textContent = x.path;
+    };
+    el.ondblclick = () => {
+      const x = d.items[+el.dataset.i];
+      if(x.kind === "dir") loadFs(x.path); else pickOk();
+    };
+  });
+}
+
+function pickOk(){
+  if(!PICK.sel){ toast(PICK.fs ? "先在盘里点一个程序" : "先点一个程序", "err"); return; }
+  PICK.cb(PICK.sel);
+  closePicker();
+}
+$("pickClose").onclick = closePicker;
+$("pickOk").onclick = pickOk;
+$("pickBrowse").onclick = () => loadFs(PICK.fs ? "" : "");
+$("pickQ").addEventListener("input", () => {
+  clearTimeout(pickTimer);
+  const q = $("pickQ").value.trim();
+  pickTimer = setTimeout(() => loadApps(q), 220);
+});
+$("pickMask").addEventListener("click", e => { if(e.target === $("pickMask")) closePicker(); });
+document.addEventListener("keydown", e => {
+  if(e.key === "Escape" && $("pickMask").classList.contains("on")) closePicker();
+});
+
+$("pickA").onclick = () => openPicker("watch", a => {
+  const base = a.path.split(/[\\/]/).pop();
+  if(/\.(bat|cmd)$/i.test(base)){
+    $("fName").value = "cmd.exe";
+    $("fCmd").value = base;
+    toast("批处理不是进程，已填成 cmd.exe + " + base, "ok");
+  }else{
+    $("fName").value = base;
+    if(!$("fCmd").value.trim()) $("fCmd").value = "";
+  }
   syncShellWarn();
-  toast("填成 cmd.exe + 「" + f.name + "」了。批处理如果只是拉起某个程序，改成绑那个程序更稳", "ok");
-};
+});
+$("pickB").onclick = () => openPicker("launch", a => { $("fExe").value = a.path; });
 
 function resetForm(){
   EDITING = null;
   $("formTitle").textContent = "挂一盏新铃";
   $("fName").value = ""; $("fType").value = "process-start";
-  $("fCmd").value = ""; $("fAct").value = "poke-guard";
+  $("fCmd").value = ""; $("fAct").value = "launch";
   $("fCmdline").value = ""; $("fText").value = "";
+  $("fExe").value = ""; $("fArgs").value = "";
   $("fDeb").value = 30; $("fSweep").checked = false; $("fWhy").value = "";
   $("saveBtn").textContent = "挂上去";
   $("cancelBtn").style.display = "none";
@@ -397,6 +569,8 @@ function editRule(id){
   $("fCmd").value = w.cmdlineHas || "";
   $("fAct").value = a.type || "poke-guard";
   $("fCmdline").value = Array.isArray(a.cmd) ? a.cmd.join(" ") : (a.cmd || "");
+  $("fExe").value = a.exe || "";
+  $("fArgs").value = Array.isArray(a.args) ? a.args.join(" ") : (a.args || "");
   $("fText").value = a.text || "";
   $("fDeb").value = r.debounceSec || 30;
   $("fSweep").checked = !!w.fireOnStart;
@@ -420,6 +594,13 @@ $("saveBtn").onclick = async () => {
 
   const kind = $("fAct").value;
   const act = {type: kind};
+  if(kind === "launch"){
+    const exe = $("fExe").value.trim().replace(/^"|"$/g, "");
+    if(!exe){ toast("先选要启动的那个程序", "err"); return; }
+    act.exe = exe;
+    const ar = $("fArgs").value.trim();
+    if(ar) act.args = ar;
+  }
   if(kind === "run"){
     const line = $("fCmdline").value.trim();
     if(!line){ toast("填一下要跑的命令", "err"); return; }
